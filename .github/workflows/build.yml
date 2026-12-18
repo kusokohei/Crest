@@ -13,9 +13,10 @@ on:
     paths-ignore:
       - '*.md'
 
-# Read-only by default; no automatic commits or force-pushes to any branch.
+# Write permission is used to commit built .cs3 and plugins.json to the `builds` branch
+# without force-pushing or rewriting history.
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -53,3 +54,36 @@ jobs:
             Crest/build/*.cs3
             build/plugins.json
           if-no-files-found: warn
+
+      - name: Publish to builds branch (no force-push)
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp Crest/build/*.cs3 "$RUNNER_TEMP/out/"
+          cp build/plugins.json "$RUNNER_TEMP/out/"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin builds > /dev/null 2>&1; then
+            git fetch origin builds
+            git worktree add "$RUNNER_TEMP/builds" origin/builds
+            git -C "$RUNNER_TEMP/builds" checkout -B builds
+          else
+            git worktree add --detach "$RUNNER_TEMP/builds"
+            git -C "$RUNNER_TEMP/builds" checkout --orphan builds
+            git -C "$RUNNER_TEMP/builds" rm -rf .
+          fi
+
+          rm -f "$RUNNER_TEMP/builds/"*.cs3
+          cp "$RUNNER_TEMP/out/"*.cs3 "$RUNNER_TEMP/builds/"
+          cp "$RUNNER_TEMP/out/plugins.json" "$RUNNER_TEMP/builds/"
+
+          cd "$RUNNER_TEMP/builds"
+          git add -A
+          if [ -n "$(git status --porcelain)" ]; then
+            git commit -m "Build ${GITHUB_SHA::7}"
+            git push origin builds
+          else
+            echo "No build changes to publish."
+          fi

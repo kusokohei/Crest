@@ -1,0 +1,8 @@
+{
+  "name": "Crest",
+  "description": "Crest CloudStream extension repository",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/kusokohei/Crest/builds/plugins.json"
+  ]
+}
