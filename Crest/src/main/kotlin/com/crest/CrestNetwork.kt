@@ -100,17 +100,18 @@ class CrestNetwork(
         val carriesCredentials = hasCredentialHeaders(initialHeaders)
 
         return try {
-            val snapshot = if (carriesCredentials) {
+            val outcome = if (carriesCredentials) {
                 executeWithSafeRedirects(url, initialHeaders)
             } else {
-                transport.get(url, initialHeaders, timeoutSeconds, allowRedirects = true)
+                RedirectOutcome.Response(
+                    transport.get(url, initialHeaders, timeoutSeconds, allowRedirects = true)
+                )
             }
 
-            if (snapshot is RedirectOutcome.Failure) {
-                return CrestFetchResult.Failure(snapshot.diagnostic)
+            val finalResponse = when (outcome) {
+                is RedirectOutcome.Failure -> return CrestFetchResult.Failure(outcome.diagnostic)
+                is RedirectOutcome.Response -> outcome.snapshot
             }
-
-            val finalResponse = (snapshot as RedirectOutcome.Response).snapshot
             val diagnostic = CrestAccessDiagnostics.classify(finalResponse)
             if (diagnostic.isOk) {
                 CrestFetchResult.Success(finalResponse, diagnostic)
