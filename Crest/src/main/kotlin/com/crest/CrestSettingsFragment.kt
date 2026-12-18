@@ -38,6 +38,23 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
             setPadding(pad, pad, pad, pad)
         }
 
+        val activeModeText = TextView(ctx).apply {
+            textSize = 13f
+            setPadding(0, 0, 0, pad / 2)
+        }
+
+        fun updateModeLabel() {
+            val creds = CrestSettings.readCredentials()
+            val mode = CrestDataSourceSelector.resolveMode(creds)
+            val target = if (mode == DataSourceMode.ORIGINAL_HTML) {
+                CrestProvider.DEFAULT_MAIN_URL
+            } else {
+                creds.apiBaseUrl.orEmpty()
+            }
+            activeModeText.text = "Active Mode: ${mode.displayName}\nTarget: $target"
+        }
+        updateModeLabel()
+
         val statusLabel = TextView(ctx).apply {
             text = "Connection Status"
             textSize = 14f
@@ -47,9 +64,22 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
             setPadding(0, 4, 0, pad / 2)
         }
 
+        val htmlSectionLabel = TextView(ctx).apply {
+            text = "Original HTML Source: ${CrestProvider.DEFAULT_MAIN_URL}"
+            textSize = 13f
+            setPadding(0, pad / 2, 0, 4)
+        }
+
+        val apiSectionLabel = TextView(ctx).apply {
+            text = "Authorized API Source (Optional)"
+            textSize = 13f
+            setPadding(0, pad / 2, 0, 4)
+        }
+
         val noteText = TextView(ctx).apply {
-            text = "Optional authorized API settings only. Do not enter Cloudflare clearance " +
-                "cookies. Stored in app-private SharedPreferences (not plugin-encrypted)."
+            text = "API Key and Bearer Token are sent ONLY to the Authorized API base URL origin " +
+                "(never to the original HTML site). Do not enter Cloudflare clearance cookies. " +
+                "Stored in app-private SharedPreferences (not plugin-encrypted)."
             textSize = 12f
             setPadding(0, 0, 0, pad / 2)
         }
@@ -76,15 +106,33 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
             text = "Test Connection"
             setOnClickListener {
                 isEnabled = false
-                statusText.text = "Testing connection..."
-                val targetUrl = apiUrlInput.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: CrestProvider.DEFAULT_MAIN_URL
+                val apiUrl = apiUrlInput.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                val targetUrl = apiUrl ?: CrestProvider.DEFAULT_MAIN_URL
+                val testedMode = if (apiUrl != null) {
+                    "Authorized API Source"
+                } else {
+                    "Original HTML Source"
+                }
+                statusText.text = "Testing $testedMode ($targetUrl)..."
+
+                // Use the currently typed values for this one-off connection test without persisting secrets.
+                val testNetwork = CrestNetwork(
+                    transport = CloudStreamHttpTransport,
+                    timeoutSeconds = CrestNetwork.DEFAULT_TIMEOUT_SECONDS,
+                    credentialsProvider = {
+                        AuthorizedCredentials(
+                            apiBaseUrl = apiUrl,
+                            apiKey = apiKeyInput.text?.toString()?.trim()?.takeIf { it.isNotEmpty() },
+                            bearerToken = tokenInput.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                        )
+                    }
+                )
                 uiScope.launch {
                     val diagnostic = withContext(Dispatchers.IO) {
-                        CrestNetwork.default().testConnection(targetUrl)
+                        testNetwork.testConnection(targetUrl)
                     }
                     CrestSettings.setLastStatus(diagnostic)
-                    statusText.text = CrestSettings.getLastStatus()
+                    statusText.text = "[$testedMode]\n${CrestSettings.getLastStatus()}"
                     isEnabled = true
                 }
             }
@@ -97,14 +145,18 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
                 apiUrlInput.setText("")
                 apiKeyInput.setText("")
                 tokenInput.setText("")
-                statusText.text = "Settings cleared."
+                updateModeLabel()
+                statusText.text = "Settings cleared. Active mode reverted to Original HTML Source."
                 Toast.makeText(ctx, "Crest settings cleared", Toast.LENGTH_SHORT).show()
             }
         }
 
+        container.addView(activeModeText)
         container.addView(statusLabel)
         container.addView(statusText)
         container.addView(testButton)
+        container.addView(htmlSectionLabel)
+        container.addView(apiSectionLabel)
         container.addView(noteText)
         container.addView(apiUrlInput)
         container.addView(apiKeyInput)
@@ -125,6 +177,7 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
                 if (error != null) {
                     Toast.makeText(ctx, error, Toast.LENGTH_LONG).show()
                 } else {
+                    updateModeLabel()
                     Toast.makeText(ctx, "Crest settings saved", Toast.LENGTH_SHORT).show()
                 }
             }

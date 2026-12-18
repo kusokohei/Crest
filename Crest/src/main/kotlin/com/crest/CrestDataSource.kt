@@ -1,6 +1,14 @@
 package com.crest
 
 /**
+ * Active source mode selected from [AuthorizedCredentials].
+ */
+enum class DataSourceMode(val displayName: String) {
+    ORIGINAL_HTML("Original HTML Source"),
+    AUTHORIZED_API_UNCONFIGURED("Authorized API Source (schema not yet configured)")
+}
+
+/**
  * Outcome wrapper for data-source operations so callers can surface
  * accurate access diagnostics instead of silently swallowing failures.
  */
@@ -15,10 +23,66 @@ sealed class CrestSourceResult<out T> {
  * changing [CrestParser] or inventing unverified endpoints.
  */
 interface CrestDataSource {
+    val mode: DataSourceMode
     suspend fun fetchHomepage(page: Int): CrestSourceResult<List<ParsedItem>>
     suspend fun search(query: String): CrestSourceResult<List<ParsedItem>>
     suspend fun fetchDetail(url: String): CrestSourceResult<ParsedDetail>
     suspend fun fetchVideoSources(url: String): CrestSourceResult<List<ParsedVideoSource>>
+}
+
+/**
+ * Selects the active [CrestDataSource] based on the saved settings.
+ * When an authorized API base URL is saved, Crest does NOT silently fall back
+ * to the original HTML site (which would show a misleading Cloudflare 403).
+ */
+object CrestDataSourceSelector {
+    fun resolveMode(credentials: AuthorizedCredentials): DataSourceMode {
+        return if (credentials.apiBaseUrl.isNullOrBlank()) {
+            DataSourceMode.ORIGINAL_HTML
+        } else {
+            DataSourceMode.AUTHORIZED_API_UNCONFIGURED
+        }
+    }
+
+    fun select(
+        network: CrestNetwork,
+        htmlBaseUrl: String,
+        credentials: AuthorizedCredentials
+    ): CrestDataSource {
+        return when (resolveMode(credentials)) {
+            DataSourceMode.ORIGINAL_HTML -> HtmlCrestDataSource(network = network, baseUrl = htmlBaseUrl)
+            DataSourceMode.AUTHORIZED_API_UNCONFIGURED -> UnconfiguredApiCrestDataSource(
+                apiBaseUrl = credentials.apiBaseUrl.orEmpty()
+            )
+        }
+    }
+}
+
+/**
+ * Returned when the user has configured an Authorized API Base URL, but no
+ * documented JSON API endpoint paths / response schema have been implemented yet.
+ */
+class UnconfiguredApiCrestDataSource(
+    private val apiBaseUrl: String
+) : CrestDataSource {
+    override val mode: DataSourceMode = DataSourceMode.AUTHORIZED_API_UNCONFIGURED
+
+    private fun unconfiguredFailure(): CrestSourceResult.Failure {
+        val safeUrl = CrestAccessDiagnostics.redactSecrets(apiBaseUrl)
+        return CrestSourceResult.Failure(
+            DiagnosticResult(
+                status = AccessStatus.UNEXPECTED_JSON,
+                message = "Authorized API URL is saved, but API endpoint mappings are not implemented yet.",
+                detail = "Crest did not fall back to the original HTML site. Provide documented API paths and sample JSON to enable API mode.",
+                url = safeUrl
+            )
+        )
+    }
+
+    override suspend fun fetchHomepage(page: Int): CrestSourceResult<List<ParsedItem>> = unconfiguredFailure()
+    override suspend fun search(query: String): CrestSourceResult<List<ParsedItem>> = unconfiguredFailure()
+    override suspend fun fetchDetail(url: String): CrestSourceResult<ParsedDetail> = unconfiguredFailure()
+    override suspend fun fetchVideoSources(url: String): CrestSourceResult<List<ParsedVideoSource>> = unconfiguredFailure()
 }
 
 /**
@@ -29,6 +93,8 @@ class HtmlCrestDataSource(
     private val network: CrestNetwork,
     private val baseUrl: String
 ) : CrestDataSource {
+    override val mode: DataSourceMode = DataSourceMode.ORIGINAL_HTML
+
     override suspend fun fetchHomepage(page: Int): CrestSourceResult<List<ParsedItem>> {
         val pageUrl = if (page <= 1) "${baseUrl.trimEnd('/')}/" else "${baseUrl.trimEnd('/')}/page/$page"
         return when (val result = network.fetchHtml(pageUrl)) {

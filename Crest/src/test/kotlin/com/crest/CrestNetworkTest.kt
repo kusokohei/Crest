@@ -140,7 +140,8 @@ class CrestNetworkTest {
             override suspend fun get(
                 url: String,
                 headers: Map<String, String>,
-                timeoutSeconds: Int
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
             ): HttpResponseSnapshot {
                 capturedHeaders = headers
                 return HttpResponseSnapshot(
@@ -156,6 +157,7 @@ class CrestNetworkTest {
             transport = transport,
             credentialsProvider = {
                 AuthorizedCredentials(
+                    apiBaseUrl = "https://api.example.com",
                     apiKey = "cf_clearance=should-not-be-sent",
                     bearerToken = "authorized-token"
                 )
@@ -166,10 +168,107 @@ class CrestNetworkTest {
         assertTrue(invalid is CrestFetchResult.Failure)
         assertEquals(AccessStatus.INVALID_URL, (invalid as CrestFetchResult.Failure).diagnostic.status)
 
-        val valid = network.fetchHtml("$baseUrl/", referer = "$baseUrl/")
-        assertTrue(valid is CrestFetchResult.Success)
+        // Original HTML origin must NOT receive authorized API credentials.
+        val htmlResult = network.fetchHtml("$baseUrl/", referer = "$baseUrl/")
+        assertTrue(htmlResult is CrestFetchResult.Success)
+        assertNull(capturedHeaders["X-API-Key"])
+        assertNull(capturedHeaders["Authorization"])
+
+        // Configured API origin receives authorized Bearer token, still rejects challenge cookies.
+        val apiResult = network.fetchHtml("https://api.example.com/v1/catalog")
+        assertTrue(apiResult is CrestFetchResult.Success)
         assertNull(capturedHeaders["X-API-Key"])
         assertEquals("Bearer authorized-token", capturedHeaders["Authorization"])
+    }
+
+    @Test
+    fun dataSourceSelector_switchesModeWithoutSilentFallback() = runBlocking {
+        var transportCalls = 0
+        val transport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                transportCalls++
+                return HttpResponseSnapshot(
+                    url = url,
+                    statusCode = 200,
+                    contentType = "text/html",
+                    body = "<html><body></body></html>"
+                )
+            }
+        }
+        val network = CrestNetwork(transport)
+
+        val htmlSource = CrestDataSourceSelector.select(
+            network = network,
+            htmlBaseUrl = baseUrl,
+            credentials = AuthorizedCredentials()
+        )
+        assertEquals(DataSourceMode.ORIGINAL_HTML, htmlSource.mode)
+
+        val apiSource = CrestDataSourceSelector.select(
+            network = network,
+            htmlBaseUrl = baseUrl,
+            credentials = AuthorizedCredentials(apiBaseUrl = "https://api.example.com")
+        )
+        assertEquals(DataSourceMode.AUTHORIZED_API_UNCONFIGURED, apiSource.mode)
+
+        val result = apiSource.fetchHomepage(1)
+        assertTrue(result is CrestSourceResult.Failure)
+        assertEquals(0, transportCalls)
+    }
+
+    @Test
+    fun settings_persistsClearsAndRejectsChallengeCookies() {
+        val data = mutableMapOf<String, String>()
+        val fakeStore = object : CrestKeyValueStore {
+            override fun getString(key: String): String? = data[key]
+            override fun putString(key: String, value: String) {
+                data[key] = value
+            }
+            override fun clear() {
+                data.clear()
+            }
+        }
+        CrestSettings.initForTest(fakeStore)
+
+        val rejected = CrestSettings.saveCredentials(
+            apiBaseUrl = "https://api.example.com",
+            apiKey = "cf_clearance=nope",
+            bearerToken = "tok123"
+        )
+        assertTrue(rejected != null)
+        assertNull(CrestSettings.readCredentials().apiBaseUrl)
+
+        val saved = CrestSettings.saveCredentials(
+            apiBaseUrl = " https://api.example.com ",
+            apiKey = "key123",
+            bearerToken = "tok123"
+        )
+        assertNull(saved)
+        val creds = CrestSettings.readCredentials()
+        assertEquals("https://api.example.com", creds.apiBaseUrl)
+        assertEquals("key123", creds.apiKey)
+        assertEquals("tok123", creds.bearerToken)
+        assertFalse(CrestSettings.redactedSummary(creds).contains("key123"))
+        assertFalse(CrestSettings.redactedSummary(creds).contains("tok123"))
+
+        CrestSettings.setLastStatus(
+            DiagnosticResult(
+                status = AccessStatus.HTTP_FORBIDDEN,
+                httpCode = 403,
+                message = "Denied with Bearer secret999"
+            )
+        )
+        assertFalse(CrestSettings.getLastStatus().contains("secret999"))
+        assertTrue(CrestSettings.getLastStatus().contains("[REDACTED]"))
+
+        CrestSettings.clear()
+        assertNull(CrestSettings.readCredentials().apiBaseUrl)
+        assertEquals("Not tested yet.", CrestSettings.getLastStatus())
     }
 
     @Test
@@ -187,7 +286,8 @@ class CrestNetworkTest {
             override suspend fun get(
                 url: String,
                 headers: Map<String, String>,
-                timeoutSeconds: Int
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
             ): HttpResponseSnapshot {
                 val body = if (url.contains("/detail")) missingTitleDetail else sampleListing
                 return HttpResponseSnapshot(
@@ -212,5 +312,223 @@ class CrestNetworkTest {
         val detail = source.fetchDetail("$baseUrl/detail")
         assertTrue(detail is CrestSourceResult.Failure)
         assertEquals(AccessStatus.EMPTY_RESPONSE, (detail as CrestSourceResult.Failure).diagnostic.status)
+    }
+
+    @Test
+    fun redirects_sameOriginPreservesCredentialsAndUsesManualMode() = runBlocking {
+        val requests = mutableListOf<Triple<String, Map<String, String>, Boolean>>()
+        val transport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                requests.add(Triple(url, headers, allowRedirects))
+                return if (url == "https://api.example.com/start") {
+                    HttpResponseSnapshot(
+                        url = url,
+                        statusCode = 302,
+                        headers = mapOf("Location" to "/v2/final")
+                    )
+                } else {
+                    HttpResponseSnapshot(
+                        url = url,
+                        statusCode = 200,
+                        contentType = "text/html",
+                        body = "<html><body>ok</body></html>"
+                    )
+                }
+            }
+        }
+
+        val network = CrestNetwork(
+            transport = transport,
+            credentialsProvider = {
+                AuthorizedCredentials(
+                    apiBaseUrl = "https://api.example.com",
+                    apiKey = "secret-api-key",
+                    bearerToken = "secret-bearer"
+                )
+            }
+        )
+
+        val result = network.fetchHtml("https://api.example.com/start")
+        assertTrue(result is CrestFetchResult.Success)
+        assertEquals(2, requests.size)
+        assertFalse(requests[0].third)
+        assertFalse(requests[1].third)
+        assertEquals("https://api.example.com/v2/final", requests[1].first)
+        assertEquals("secret-api-key", requests[1].second["X-API-Key"])
+        assertEquals("Bearer secret-bearer", requests[1].second["Authorization"])
+    }
+
+    @Test
+    fun redirects_crossOriginStripsBothApiKeyAndAuthorization() = runBlocking {
+        val requests = mutableListOf<Pair<String, Map<String, String>>>()
+        val transport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                requests.add(url to headers)
+                return if (url.startsWith("https://api.example.com")) {
+                    HttpResponseSnapshot(
+                        url = url,
+                        statusCode = 307,
+                        headers = mapOf("location" to "https://other.example.net/landing")
+                    )
+                } else {
+                    HttpResponseSnapshot(
+                        url = url,
+                        statusCode = 200,
+                        contentType = "text/html",
+                        body = "<html><body>external</body></html>"
+                    )
+                }
+            }
+        }
+
+        val network = CrestNetwork(
+            transport = transport,
+            credentialsProvider = {
+                AuthorizedCredentials(
+                    apiBaseUrl = "https://api.example.com",
+                    apiKey = "secret-api-key",
+                    bearerToken = "secret-bearer"
+                )
+            }
+        )
+
+        val result = network.fetchHtml("https://api.example.com/protected")
+        assertTrue(result is CrestFetchResult.Success)
+        assertEquals(2, requests.size)
+        assertEquals("secret-api-key", requests[0].second["X-API-Key"])
+        assertNull(requests[1].second["X-API-Key"])
+        assertNull(requests[1].second["Authorization"])
+    }
+
+    @Test
+    fun redirects_detectsLoopAndExceedingLimit() = runBlocking {
+        val loopTransport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                val next = if (url.endsWith("/a")) "/b" else "/a"
+                return HttpResponseSnapshot(
+                    url = url,
+                    statusCode = 302,
+                    headers = mapOf("Location" to next)
+                )
+            }
+        }
+        val creds = {
+            AuthorizedCredentials(
+                apiBaseUrl = "https://api.example.com",
+                apiKey = "k"
+            )
+        }
+        val loopResult = CrestNetwork(loopTransport, credentialsProvider = creds)
+            .fetchHtml("https://api.example.com/a")
+        assertTrue(loopResult is CrestFetchResult.Failure)
+        assertTrue((loopResult as CrestFetchResult.Failure).diagnostic.message.contains("loop", ignoreCase = true))
+
+        var hop = 0
+        val chainTransport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                hop++
+                return HttpResponseSnapshot(
+                    url = url,
+                    statusCode = 302,
+                    headers = mapOf("Location" to "/hop-$hop")
+                )
+            }
+        }
+        val chainResult = CrestNetwork(chainTransport, credentialsProvider = creds)
+            .fetchHtml("https://api.example.com/hop-0")
+        assertTrue(chainResult is CrestFetchResult.Failure)
+        assertTrue((chainResult as CrestFetchResult.Failure).diagnostic.message.contains("Too many redirects"))
+    }
+
+    @Test
+    fun redirects_rejectsUnsafeAndMissingLocation() = runBlocking {
+        val creds = {
+            AuthorizedCredentials(
+                apiBaseUrl = "https://api.example.com",
+                apiKey = "k"
+            )
+        }
+
+        val unsafeTransport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                return HttpResponseSnapshot(
+                    url = url,
+                    statusCode = 302,
+                    headers = mapOf("Location" to "javascript:alert(1)")
+                )
+            }
+        }
+        val unsafeResult = CrestNetwork(unsafeTransport, credentialsProvider = creds)
+            .fetchHtml("https://api.example.com/start")
+        assertTrue(unsafeResult is CrestFetchResult.Failure)
+        assertEquals(AccessStatus.INVALID_URL, (unsafeResult as CrestFetchResult.Failure).diagnostic.status)
+
+        val missingLocationTransport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                return HttpResponseSnapshot(
+                    url = url,
+                    statusCode = 302,
+                    headers = emptyMap()
+                )
+            }
+        }
+        val missingResult = CrestNetwork(missingLocationTransport, credentialsProvider = creds)
+            .fetchHtml("https://api.example.com/start")
+        assertTrue(missingResult is CrestFetchResult.Failure)
+        assertEquals(AccessStatus.HTTP_ERROR, (missingResult as CrestFetchResult.Failure).diagnostic.status)
+    }
+
+    @Test
+    fun htmlRequest_keepsAutomaticRedirectsEnabled() = runBlocking {
+        var sawAllowRedirects: Boolean? = null
+        val transport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                sawAllowRedirects = allowRedirects
+                return HttpResponseSnapshot(
+                    url = url,
+                    statusCode = 200,
+                    contentType = "text/html",
+                    body = "<html><body>ok</body></html>"
+                )
+            }
+        }
+        val result = CrestNetwork(transport).fetchHtml("$baseUrl/")
+        assertTrue(result is CrestFetchResult.Success)
+        assertEquals(true, sawAllowRedirects)
     }
 }

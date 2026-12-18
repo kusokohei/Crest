@@ -29,24 +29,26 @@ interface CrestHttpTransport {
     suspend fun get(
         url: String,
         headers: Map<String, String>,
-        timeoutSeconds: Int
+        timeoutSeconds: Int,
+        allowRedirects: Boolean = true
     ): HttpResponseSnapshot
 }
 
 /**
  * Default transport backed by CloudStream's standard NiceHttp/OkHttp client.
- * Performs normal HTTPS requests with redirects enabled and no anti-bot evasion.
+ * Performs normal HTTPS requests with no anti-bot evasion.
  */
 object CloudStreamHttpTransport : CrestHttpTransport {
     override suspend fun get(
         url: String,
         headers: Map<String, String>,
-        timeoutSeconds: Int
+        timeoutSeconds: Int,
+        allowRedirects: Boolean
     ): HttpResponseSnapshot {
         val response = app.get(
             url = url,
             headers = headers,
-            allowRedirects = true,
+            allowRedirects = allowRedirects,
             timeout = timeoutSeconds.toLong()
         )
         val headerMap = mutableMapOf<String, String>()
@@ -67,7 +69,8 @@ object CloudStreamHttpTransport : CrestHttpTransport {
 
 /**
  * Centralized networking layer for Crest.
- * Keeps HTTP access, standard headers, timeouts, and diagnostics separate from [CrestParser].
+ * Keeps HTTP access, standard headers, timeouts, redirect security, and diagnostics
+ * separate from [CrestParser].
  */
 class CrestNetwork(
     private val transport: CrestHttpTransport = CloudStreamHttpTransport,
@@ -76,6 +79,11 @@ class CrestNetwork(
 ) {
     /**
      * Fetches an HTML page using normal HTTPS headers and classifies the response.
+     *
+     * For requests carrying authorized API credentials (`X-API-Key` or `Authorization`),
+     * automatic redirects are disabled and followed manually so custom credential headers
+     * are stripped on any cross-origin redirect. Unauthenticated HTML requests keep
+     * standard automatic redirect behavior unchanged.
      */
     suspend fun fetchHtml(url: String, referer: String? = null): CrestFetchResult {
         if (!isValidHttpUrl(url)) {
@@ -88,12 +96,24 @@ class CrestNetwork(
             )
         }
 
-        val headers = buildHeaders(referer)
+        val initialHeaders = buildHeaders(url = url, referer = referer)
+        val carriesCredentials = hasCredentialHeaders(initialHeaders)
+
         return try {
-            val snapshot = transport.get(url, headers, timeoutSeconds)
-            val diagnostic = CrestAccessDiagnostics.classify(snapshot)
+            val snapshot = if (carriesCredentials) {
+                executeWithSafeRedirects(url, initialHeaders)
+            } else {
+                transport.get(url, initialHeaders, timeoutSeconds, allowRedirects = true)
+            }
+
+            if (snapshot is RedirectOutcome.Failure) {
+                return CrestFetchResult.Failure(snapshot.diagnostic)
+            }
+
+            val finalResponse = (snapshot as RedirectOutcome.Response).snapshot
+            val diagnostic = CrestAccessDiagnostics.classify(finalResponse)
             if (diagnostic.isOk) {
-                CrestFetchResult.Success(snapshot, diagnostic)
+                CrestFetchResult.Success(finalResponse, diagnostic)
             } else {
                 CrestFetchResult.Failure(diagnostic)
             }
@@ -114,9 +134,11 @@ class CrestNetwork(
 
     /**
      * Builds consistent standard request headers plus optional website-owner-authorized
-     * credentials. Never attaches Cloudflare challenge-clearance cookies.
+     * credentials. Credentials are attached ONLY when the request targets the configured
+     * `apiBaseUrl` origin (same scheme, host, and effective port). Never attaches
+     * Cloudflare challenge-clearance cookies.
      */
-    fun buildHeaders(referer: String? = null): Map<String, String> {
+    fun buildHeaders(url: String? = null, referer: String? = null): Map<String, String> {
         val headers = linkedMapOf(
             "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language" to "en-US,en;q=0.9"
@@ -126,16 +148,159 @@ class CrestNetwork(
         }
 
         val creds = credentialsProvider()
-        val apiKey = creds.apiKey?.trim().orEmpty()
-        if (apiKey.isNotEmpty() && !CrestAccessDiagnostics.containsChallengeCookie(apiKey)) {
-            headers["X-API-Key"] = apiKey
-        }
-        val bearerToken = creds.bearerToken?.trim().orEmpty()
-        if (bearerToken.isNotEmpty() && !CrestAccessDiagnostics.containsChallengeCookie(bearerToken)) {
-            headers["Authorization"] = "Bearer $bearerToken"
+        val shouldAttachApiCreds = !url.isNullOrBlank() &&
+            !creds.apiBaseUrl.isNullOrBlank() &&
+            isSameOrigin(url, creds.apiBaseUrl)
+
+        if (shouldAttachApiCreds) {
+            val apiKey = creds.apiKey?.trim().orEmpty()
+            if (apiKey.isNotEmpty() && !CrestAccessDiagnostics.containsChallengeCookie(apiKey)) {
+                headers["X-API-Key"] = apiKey
+            }
+            val bearerToken = creds.bearerToken?.trim().orEmpty()
+            if (bearerToken.isNotEmpty() && !CrestAccessDiagnostics.containsChallengeCookie(bearerToken)) {
+                headers["Authorization"] = "Bearer $bearerToken"
+            }
         }
 
         return headers
+    }
+
+    private suspend fun executeWithSafeRedirects(
+        startUrl: String,
+        startHeaders: Map<String, String>
+    ): RedirectOutcome {
+        var currentUrl = startUrl
+        var currentHeaders = startHeaders
+        val visited = mutableSetOf(startUrl)
+        var redirectCount = 0
+
+        while (true) {
+            val response = transport.get(
+                url = currentUrl,
+                headers = currentHeaders,
+                timeoutSeconds = timeoutSeconds,
+                allowRedirects = false
+            )
+
+            if (response.statusCode !in REDIRECT_STATUS_CODES) {
+                return RedirectOutcome.Response(response)
+            }
+
+            if (redirectCount >= MAX_REDIRECTS) {
+                return RedirectOutcome.Failure(
+                    DiagnosticResult(
+                        status = AccessStatus.HTTP_ERROR,
+                        httpCode = response.statusCode,
+                        message = "Too many redirects (limit $MAX_REDIRECTS).",
+                        url = CrestAccessDiagnostics.redactSecrets(currentUrl)
+                    )
+                )
+            }
+
+            val rawLocation = findHeader(response.headers, "Location")
+            if (rawLocation.isNullOrBlank()) {
+                return RedirectOutcome.Failure(
+                    DiagnosticResult(
+                        status = AccessStatus.HTTP_ERROR,
+                        httpCode = response.statusCode,
+                        message = "Redirect response (HTTP ${response.statusCode}) missing Location header.",
+                        url = CrestAccessDiagnostics.redactSecrets(currentUrl)
+                    )
+                )
+            }
+
+            val nextUrl = resolveRedirectUrl(rawLocation, currentUrl)
+                ?: return RedirectOutcome.Failure(
+                    DiagnosticResult(
+                        status = AccessStatus.INVALID_URL,
+                        httpCode = response.statusCode,
+                        message = "Redirect Location is invalid or uses an unsupported scheme.",
+                        url = CrestAccessDiagnostics.redactSecrets(rawLocation)
+                    )
+                )
+
+            if (!visited.add(nextUrl)) {
+                return RedirectOutcome.Failure(
+                    DiagnosticResult(
+                        status = AccessStatus.HTTP_ERROR,
+                        httpCode = response.statusCode,
+                        message = "Redirect loop detected.",
+                        url = CrestAccessDiagnostics.redactSecrets(nextUrl)
+                    )
+                )
+            }
+
+            // Preserve credential headers ONLY on the exact same origin (scheme, host, port).
+            if (!isSameOrigin(nextUrl, currentUrl)) {
+                currentHeaders = stripCredentialHeaders(currentHeaders)
+            }
+
+            currentUrl = nextUrl
+            redirectCount++
+        }
+    }
+
+    internal fun resolveRedirectUrl(rawLocation: String, baseUrl: String): String? {
+        val trimmed = rawLocation.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("javascript:", ignoreCase = true) ||
+            trimmed.startsWith("data:", ignoreCase = true) ||
+            trimmed.startsWith("about:", ignoreCase = true)
+        ) {
+            return null
+        }
+
+        return try {
+            val resolved = URI(baseUrl.trim()).resolve(trimmed)
+            val candidate = resolved.toString()
+            if (isValidHttpUrl(candidate)) candidate else null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    internal fun isSameOrigin(targetUrl: String, apiBaseUrl: String): Boolean {
+        return try {
+            val target = URI(targetUrl.trim())
+            val api = URI(apiBaseUrl.trim())
+            val targetScheme = target.scheme?.lowercase() ?: return false
+            val apiScheme = api.scheme?.lowercase() ?: return false
+            if (targetScheme != apiScheme) return false
+            val targetHost = target.host?.lowercase() ?: return false
+            val apiHost = api.host?.lowercase() ?: return false
+            if (targetHost != apiHost) return false
+            effectivePort(target) == effectivePort(api)
+        } catch (_: IllegalArgumentException) {
+            false
+        }
+    }
+
+    private fun effectivePort(uri: URI): Int {
+        if (uri.port != -1) return uri.port
+        return when (uri.scheme?.lowercase()) {
+            "https" -> 443
+            "http" -> 80
+            else -> -1
+        }
+    }
+
+    private fun hasCredentialHeaders(headers: Map<String, String>): Boolean {
+        return headers.keys.any { key ->
+            key.equals(HEADER_API_KEY, ignoreCase = true) ||
+                key.equals(HEADER_AUTHORIZATION, ignoreCase = true)
+        }
+    }
+
+    private fun stripCredentialHeaders(headers: Map<String, String>): Map<String, String> {
+        return headers.filterKeys { key ->
+            !key.equals(HEADER_API_KEY, ignoreCase = true) &&
+                !key.equals(HEADER_AUTHORIZATION, ignoreCase = true)
+        }
+    }
+
+    private fun findHeader(headers: Map<String, String>, name: String): String? {
+        return headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
     }
 
     private fun isValidHttpUrl(rawUrl: String): Boolean {
@@ -150,8 +315,17 @@ class CrestNetwork(
         }
     }
 
+    private sealed class RedirectOutcome {
+        data class Response(val snapshot: HttpResponseSnapshot) : RedirectOutcome()
+        data class Failure(val diagnostic: DiagnosticResult) : RedirectOutcome()
+    }
+
     companion object {
         const val DEFAULT_TIMEOUT_SECONDS = 15
+        const val MAX_REDIRECTS = 5
+        private const val HEADER_API_KEY = "X-API-Key"
+        private const val HEADER_AUTHORIZATION = "Authorization"
+        private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
 
         fun default(): CrestNetwork = CrestNetwork(
             transport = CloudStreamHttpTransport,

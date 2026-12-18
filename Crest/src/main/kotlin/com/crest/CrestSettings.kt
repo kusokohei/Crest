@@ -4,6 +4,26 @@ import android.content.Context
 import android.content.SharedPreferences
 
 /**
+ * Small storage abstraction so settings persistence can be unit-tested
+ * without Android SharedPreferences or Robolectric.
+ */
+interface CrestKeyValueStore {
+    fun getString(key: String): String?
+    fun putString(key: String, value: String)
+    fun clear()
+}
+
+private class SharedPrefsStore(private val prefs: SharedPreferences) : CrestKeyValueStore {
+    override fun getString(key: String): String? = prefs.getString(key, null)
+    override fun putString(key: String, value: String) {
+        prefs.edit().putString(key, value).apply()
+    }
+    override fun clear() {
+        prefs.edit().clear().apply()
+    }
+}
+
+/**
  * Manages optional website-owner-authorized settings for Crest.
  *
  * Security limitation:
@@ -20,18 +40,23 @@ object CrestSettings {
     private const val KEY_LAST_STATUS = "last_status"
 
     @Volatile
-    private var prefs: SharedPreferences? = null
+    private var store: CrestKeyValueStore? = null
 
     fun init(context: Context) {
-        prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        store = SharedPrefsStore(prefs)
+    }
+
+    internal fun initForTest(customStore: CrestKeyValueStore) {
+        store = customStore
     }
 
     fun readCredentials(): AuthorizedCredentials {
-        val p = prefs ?: return AuthorizedCredentials()
+        val s = store ?: return AuthorizedCredentials()
         return AuthorizedCredentials(
-            apiBaseUrl = p.getString(KEY_API_BASE_URL, null)?.trim()?.takeIf { it.isNotEmpty() },
-            apiKey = p.getString(KEY_API_KEY, null)?.trim()?.takeIf { it.isNotEmpty() },
-            bearerToken = p.getString(KEY_BEARER_TOKEN, null)?.trim()?.takeIf { it.isNotEmpty() }
+            apiBaseUrl = s.getString(KEY_API_BASE_URL)?.trim()?.takeIf { it.isNotEmpty() },
+            apiKey = s.getString(KEY_API_KEY)?.trim()?.takeIf { it.isNotEmpty() },
+            bearerToken = s.getString(KEY_BEARER_TOKEN)?.trim()?.takeIf { it.isNotEmpty() }
         )
     }
 
@@ -50,17 +75,15 @@ object CrestSettings {
             return "Cloudflare challenge-clearance cookies are not accepted."
         }
 
-        val p = prefs ?: return "Settings storage is not initialized."
-        p.edit()
-            .putString(KEY_API_BASE_URL, apiBaseUrl?.trim().orEmpty())
-            .putString(KEY_API_KEY, apiKey?.trim().orEmpty())
-            .putString(KEY_BEARER_TOKEN, bearerToken?.trim().orEmpty())
-            .apply()
+        val s = store ?: return "Settings storage is not initialized."
+        s.putString(KEY_API_BASE_URL, apiBaseUrl?.trim().orEmpty())
+        s.putString(KEY_API_KEY, apiKey?.trim().orEmpty())
+        s.putString(KEY_BEARER_TOKEN, bearerToken?.trim().orEmpty())
         return null
     }
 
     fun getLastStatus(): String {
-        return prefs?.getString(KEY_LAST_STATUS, null)
+        return store?.getString(KEY_LAST_STATUS)
             ?.takeIf { it.isNotBlank() }
             ?: "Not tested yet."
     }
@@ -73,11 +96,11 @@ object CrestSettings {
                 append(CrestAccessDiagnostics.redactSecrets(diagnostic.detail))
             }
         }
-        prefs?.edit()?.putString(KEY_LAST_STATUS, safeSummary)?.apply()
+        store?.putString(KEY_LAST_STATUS, safeSummary)
     }
 
     fun clear() {
-        prefs?.edit()?.clear()?.apply()
+        store?.clear()
     }
 
     /**

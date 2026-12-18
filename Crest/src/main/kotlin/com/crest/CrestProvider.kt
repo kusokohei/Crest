@@ -31,7 +31,11 @@ class CrestProvider(
     )
 
     private val dataSource: CrestDataSource
-        get() = HtmlCrestDataSource(network = network, baseUrl = mainUrl)
+        get() = CrestDataSourceSelector.select(
+            network = network,
+            htmlBaseUrl = mainUrl,
+            credentials = CrestSettings.readCredentials()
+        )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         return when (val result = dataSource.fetchHomepage(page)) {
