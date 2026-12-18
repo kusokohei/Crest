@@ -1,5 +1,6 @@
 package com.crest
 
+import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
@@ -7,7 +8,6 @@ import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
-import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mainPageOf
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
@@ -18,8 +18,10 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 
-class CrestProvider : MainAPI() {
-    override var mainUrl = "https://uncutmaza.cc"
+class CrestProvider(
+    private val network: CrestNetwork = CrestNetwork.default()
+) : MainAPI() {
+    override var mainUrl = DEFAULT_MAIN_URL
     override var name = "Crest"
     override var lang = "en"
     override val hasMainPage = true
@@ -28,37 +30,62 @@ class CrestProvider : MainAPI() {
         "$mainUrl/" to "Latest Videos"
     )
 
+    private val dataSource: CrestDataSource
+        get() = HtmlCrestDataSource(network = network, baseUrl = mainUrl)
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val pageUrl = if (page <= 1) "$mainUrl/" else "$mainUrl/page/$page"
-        val document = app.get(pageUrl).document
-        val items = CrestParser.parseListing(document, mainUrl)
-        return newHomePageResponse(
-            name = request.name,
-            list = items.map { it.toSearchResponse() },
-            hasNext = items.isNotEmpty()
-        )
+        return when (val result = dataSource.fetchHomepage(page)) {
+            is CrestSourceResult.Success -> {
+                CrestSettings.setLastStatus(result.diagnostic)
+                newHomePageResponse(
+                    name = request.name,
+                    list = result.data.map { it.toSearchResponse() },
+                    hasNext = result.data.isNotEmpty()
+                )
+            }
+
+            is CrestSourceResult.Failure -> {
+                CrestSettings.setLastStatus(result.diagnostic)
+                throw ErrorLoadingException(result.diagnostic.message)
+            }
+        }
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val searchUrl = CrestParser.buildSearchUrl(query, mainUrl) ?: return emptyList()
-        val document = app.get(searchUrl).document
-        return CrestParser.parseListing(document, mainUrl).map { it.toSearchResponse() }
+        return when (val result = dataSource.search(query)) {
+            is CrestSourceResult.Success -> {
+                CrestSettings.setLastStatus(result.diagnostic)
+                result.data.map { it.toSearchResponse() }
+            }
+
+            is CrestSourceResult.Failure -> {
+                CrestSettings.setLastStatus(result.diagnostic)
+                emptyList()
+            }
+        }
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val absoluteUrl = CrestParser.normalizeUrl(url, mainUrl) ?: return null
-        val document = app.get(absoluteUrl).document
-        val detail = CrestParser.parseDetail(document, absoluteUrl) ?: return null
+        return when (val result = dataSource.fetchDetail(url)) {
+            is CrestSourceResult.Success -> {
+                CrestSettings.setLastStatus(result.diagnostic)
+                val detail = result.data
+                newMovieLoadResponse(
+                    name = detail.title,
+                    url = detail.url,
+                    type = TvType.Movie,
+                    dataUrl = detail.url
+                ) {
+                    posterUrl = detail.posterUrl
+                    plot = detail.plot
+                    year = detail.year
+                }
+            }
 
-        return newMovieLoadResponse(
-            name = detail.title,
-            url = detail.url,
-            type = TvType.Movie,
-            dataUrl = detail.url
-        ) {
-            posterUrl = detail.posterUrl
-            plot = detail.plot
-            year = detail.year
+            is CrestSourceResult.Failure -> {
+                CrestSettings.setLastStatus(result.diagnostic)
+                null
+            }
         }
     }
 
@@ -68,9 +95,19 @@ class CrestProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val pageUrl = CrestParser.normalizeUrl(data, mainUrl) ?: return false
-        val document = app.get(pageUrl).document
-        val sources = CrestParser.parseVideoSources(document, pageUrl)
+        val result = dataSource.fetchVideoSources(data)
+        val sources = when (result) {
+            is CrestSourceResult.Success -> {
+                CrestSettings.setLastStatus(result.diagnostic)
+                result.data
+            }
+
+            is CrestSourceResult.Failure -> {
+                CrestSettings.setLastStatus(result.diagnostic)
+                return false
+            }
+        }
+
         if (sources.isEmpty()) return false
 
         var foundAny = false
@@ -119,5 +156,9 @@ class CrestProvider : MainAPI() {
         } else {
             ExtractorLinkType.VIDEO
         }
+    }
+
+    companion object {
+        const val DEFAULT_MAIN_URL = "https://uncutmaza.cc"
     }
 }

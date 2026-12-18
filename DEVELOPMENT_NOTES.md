@@ -2,32 +2,27 @@
 
 ## Completed
 - **Phase 1 — Reference inspection:** Inspected `KSHITIJ8473/raghav` (`master`) and `recloudstream/TestPlugins` (`master`), compared AGP/Kotlin/CloudStream/Jackson versions, and checked the local Windows environment.
-- **Phase 2 — Project scaffold:** Created the minimal single-provider `Crest` project in `c:\crest` with:
-  - Official Gradle `8.12` wrapper (`gradlew`, `gradlew.bat`, `gradle/wrapper/`).
-  - Root `settings.gradle.kts`, `build.gradle.kts`, `gradle.properties`, `.gitignore`.
-  - `Crest` module (`Crest/build.gradle.kts`, `AndroidManifest.xml`, `CrestPlugin.kt`, `CrestProvider.kt`, `CrestParser.kt`).
-  - Deterministic JUnit tests (`CrestParserTest.kt`).
-  - Conservative GitHub Actions workflow (`.github/workflows/build.yml`) using JDK 17 + Ubuntu runner + Android SDK (no Android Studio needed locally). Runs unit tests, builds `.cs3` + `plugins.json`, and uploads them as workflow artifacts without force-pushing or rewriting any branch.
-  - `README.md` and this `DEVELOPMENT_NOTES.md`.
+- **Phase 2 — Project scaffold & CI:** Created the single-provider `Crest` project in `c:\crest`, official Gradle `8.12` wrapper, `repo.json`, and GitHub Actions workflow (`.github/workflows/build.yml`) publishing safely to the `builds` branch (no force-push).
+- **Phase 3 — Verified HTML parser:** Implemented `CrestParser.kt` (unchanged by the networking upgrade) and `CrestParserTest.kt` (9 JUnit tests).
+- **Phase 4 — Networking, Diagnostics & Settings Upgrade:**
+  - `CrestAccessDiagnostics.kt`: pure-Kotlin classifier for HTTP 200 HTML, Cloudflare challenge pages (without assuming all 403/503 are Cloudflare), HTTP 403/429/503/other errors, empty responses, unexpected JSON, timeouts, network errors, secret redaction, and `cf_clearance` / `__cf_bm` rejection.
+  - `CrestNetwork.kt`: centralized HTTPS layer wrapping CloudStream's `app.get(...)` behind an injectable `CrestHttpTransport` for deterministic unit testing, consistent headers, redirects, timeouts, and optional authorized API credentials.
+  - `CrestDataSource.kt`: `CrestDataSource` interface + `HtmlCrestDataSource` keeping homepage, search, detail, and video source retrieval independent for future authorized JSON API support.
+  - `CrestSettings.kt` & `CrestSettingsFragment.kt`: CloudStream `openSettings` dialog with connection status, **Test Connection** button, optional authorized API base URL / API key / Bearer token fields, and **Clear Settings** button.
+  - `CrestPlugin.kt` & `CrestProvider.kt`: wired to `CrestSettings` and `HtmlCrestDataSource`; `Crest/build.gradle.kts` bumped to `version = 2`.
+  - `CrestNetworkTest.kt`: 8 deterministic unit test methods covering HTTP 200, Cloudflare challenge detection, 403/429/503/404, empty body, unexpected JSON, timeouts, secret redaction, challenge-cookie rejection, and mocked `HtmlCrestDataSource` operations.
 
-## Current status & blockers
-1. **`CrestParser.kt` & `CrestProvider.kt` implemented from user-supplied HTML:**
-   - Listing/search parsing uses `a[data-title]`, `.entry-header span`, `img.video-main-thumb` (`data-lazy-src` -> `data-src` -> `src`, skipping `data:image/svg+xml`), `.duration`, `.views`, `.rating-bar`, and `.hd-video`.
-   - Search URL builder uses `https://uncutmaza.cc/?s={encodedQuery}`.
-   - Detail-page parsing uses `h1.entry-title`, poster priority (`meta[property="og:image"]` -> `video[poster]` -> `img.video-main-thumb`), and `meta[name="description"]`.
-   - Video source detection supports `video.js-fluid-player`, `video[src]`, `video source[src]`, and `iframe[src]`, while excluding elements inside `.wps-player__happy-inside`.
-   - Unit tests added in `CrestParserTest.kt` (9 test methods covering listing, lazy thumbs, deduplication, search URL encoding, detail metadata, video/iframe detection, and ad overlay exclusion).
-2. **Local builds / test execution not yet run:** This machine still does not have Android SDK or JDK 17 installed locally. Run the `Build Crest Extension` GitHub Actions workflow (`.github/workflows/build.yml`) after pushing to your GitHub repo to execute `:Crest:testDebugUnitTest` and build `Crest.cs3` + `plugins.json`.
+## Security & architecture limitations
+- **No anti-bot bypass:** Crest does not solve CAPTCHAs, harvest/replay Cloudflare clearance cookies, spoof browser fingerprints, or rotate proxies.
+- **Settings storage:** `CrestSettings` uses standard Android app-private `SharedPreferences` (`MODE_PRIVATE`), which is **not** hardware-encrypted by the plugin (omitting extra crypto libraries to keep the `.cs3` small and dependency-free).
+- **Authorized JSON API:** `CrestDataSource` is ready for a future authorized JSON API implementation once the website owner provides documented endpoints and JSON schemas. No API endpoints or fields were invented.
 
 ## Build verification status
-- **Not yet run locally** (no Android SDK / JDK 17 installed on this machine; GitHub Actions configured instead).
-- **Still needs real-website verification:**
-  - Confirm pagination URL format on `getMainPage` (`$mainUrl/page/$page`).
-  - Confirm whether all detail pages serve direct `<video>` / `<source>` URLs or use third-party `<iframe>` embeds supported by CloudStream's built-in extractors.
-  - Confirm whether any detail pages require a specific `Referer` header or load player sources dynamically via JavaScript.
+- **Previous CI build (v1):** Passed on GitHub Actions (`:Crest:testDebugUnitTest`, `make makePluginsJson`, published `Crest.cs3` and `plugins.json` to `builds` branch).
+- **Networking upgrade (v2):** Not yet pushed or built — run `git status`, commit, and push to trigger GitHub Actions and verify both `CrestParserTest` and `CrestNetworkTest`.
 
 ## Next steps
-1. Initialize Git locally (or connect your existing GitHub repository), review `git status`, commit, and push to `main`.
-2. Open the **Actions** tab on GitHub and verify the **Build Crest Extension** workflow runs `:Crest:testDebugUnitTest` and `make makePluginsJson` cleanly.
-3. Download `Crest.cs3` from the workflow artifacts and install it in CloudStream for real-device testing.
-4. Confirm on the live site: homepage pagination (`/page/2`), search pagination URL format, whether player sources are static HTML or JS-injected, and whether any `<iframe>` embeds are handled by CloudStream's built-in extractors.
+1. Review local changes with `git status` / `git diff`.
+2. Commit and push to `main` to trigger GitHub Actions (`:Crest:testDebugUnitTest` and `make makePluginsJson`).
+3. Update `Crest` in CloudStream and check the new **Crest Settings** dialog (**Test Connection** button).
+4. On the website owner side, either allow standard HTTPS requests to read-only catalogue endpoints or provide a documented authorized JSON API.

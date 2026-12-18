@@ -1,5 +1,5 @@
 // Use an integer for CloudStream plugin version numbers.
-version = 1
+version = 2
 
 cloudstream {
     description = "Crest CloudStream extension"
