@@ -1,0 +1,19 @@
+# Gradle / Build outputs
+.gradle/
+**/build/
+*.cs3
+plugins.json
+
+# Android / Local environment
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db

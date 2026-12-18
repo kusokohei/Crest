@@ -1,0 +1,55 @@
+name: Build Crest Extension
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - '*.md'
+
+# Read-only by default; no automatic commits or force-pushes to any branch.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Run unit tests
+        run: ./gradlew :Crest:testDebugUnitTest
+
+      - name: Build .cs3 and plugins.json
+        run: ./gradlew make makePluginsJson
+
+      - name: Upload built plugin artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: crest-cs3-and-plugins-json
+          path: |
+            Crest/build/*.cs3
+            build/plugins.json
+          if-no-files-found: warn
