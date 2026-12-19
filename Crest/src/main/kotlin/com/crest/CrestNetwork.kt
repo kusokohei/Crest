@@ -1,6 +1,7 @@
 package com.crest
 
 import com.lagradost.cloudstream3.app
+import kotlinx.coroutines.CancellationException
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.URI
@@ -147,6 +148,9 @@ class CrestNetwork(
             } else {
                 CrestFetchResult.Failure(diagnostic)
             }
+        } catch (cancel: CancellationException) {
+            // Coroutine cancellation must propagate so callers stop cleanly.
+            throw cancel
         } catch (t: Throwable) {
             val diagnostic = CrestAccessDiagnostics.classifyException(url, t)
             CrestFetchResult.Failure(
@@ -188,9 +192,10 @@ class CrestNetwork(
         }
 
         val creds = credentialsProvider()
+        // Credentials are attached only for a valid HTTPS API base URL on the exact same origin.
         val shouldAttachApiCreds = !url.isNullOrBlank() &&
-            !creds.apiBaseUrl.isNullOrBlank() &&
-            isSameOrigin(url, creds.apiBaseUrl)
+            isValidHttpsUrl(creds.apiBaseUrl) &&
+            isSameOrigin(url, creds.apiBaseUrl.orEmpty())
 
         if (shouldAttachApiCreds) {
             val apiKey = creds.apiKey?.trim().orEmpty()
@@ -386,6 +391,23 @@ class CrestNetwork(
         private const val HEADER_API_KEY = "X-API-Key"
         private const val HEADER_AUTHORIZATION = "Authorization"
         private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
+
+        /**
+         * Requires an absolute HTTPS URL with a host and no embedded user-info.
+         * Credentials must never be attached to a plain-HTTP or malformed API base URL.
+         */
+        fun isValidHttpsUrl(rawUrl: String?): Boolean {
+            val trimmed = rawUrl?.trim().orEmpty()
+            if (trimmed.isEmpty()) return false
+            return try {
+                val uri = URI(trimmed)
+                uri.scheme?.equals("https", ignoreCase = true) == true &&
+                    !uri.host.isNullOrBlank() &&
+                    uri.rawUserInfo == null
+            } catch (_: IllegalArgumentException) {
+                false
+            }
+        }
 
         fun default(): CrestNetwork = CrestNetwork(
             transport = CloudStreamHttpTransport,

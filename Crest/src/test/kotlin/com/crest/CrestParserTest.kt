@@ -205,4 +205,144 @@ class CrestParserTest {
         assertTrue(CrestParser.parseListing(doc, baseUrl).isEmpty())
         assertNull(CrestParser.parseDetail(doc, "$baseUrl/item/1"))
     }
+
+    @Test
+    fun parseListing_normalizesTitlesAndExtractsSeasonYearQuality() {
+        val html = """
+            <html><body>
+              <a href="/series-one" data-title="Download Series One Season 1 1080p WEB-DL x264"></a>
+              <a href="/movie-2024" data-title="Movie Name (2024) [720p]"></a>
+              <a href="https://external.example/sample" data-title="External Sample 4K"></a>
+            </body></html>
+        """.trimIndent()
+
+        val items = CrestParser.parseListing(Jsoup.parse(html, baseUrl), baseUrl)
+        assertEquals(3, items.size)
+
+        assertEquals("Series One • S1", items[0].title)
+        assertEquals("S1", items[0].season)
+        assertEquals(VideoQuality.Q1080, items[0].quality)
+
+        assertEquals("Movie Name (2024)", items[1].title)
+        assertEquals(2024, items[1].year)
+        assertEquals(VideoQuality.Q720, items[1].quality)
+
+        assertEquals("External Sample", items[2].title)
+        assertEquals(VideoQuality.Q2160, items[2].quality)
+        assertEquals("https://external.example/sample", items[2].url)
+    }
+
+    @Test
+    fun parseListing_thumbnailPriorityPrefersLazyThenDataSrcThenSrc() {
+        val html = """
+            <html><body>
+              <a href="/lazy" data-title="Lazy">
+                <img class="video-main-thumb" src="/src.jpg" data-src="/data-src.jpg" data-lazy-src="/lazy.jpg">
+              </a>
+              <a href="/data-src" data-title="Data Src">
+                <img class="video-main-thumb" src="/src2.jpg" data-src="/data-src2.jpg">
+              </a>
+              <a href="/src" data-title="Src">
+                <img class="video-main-thumb" src="/src3.jpg">
+              </a>
+            </body></html>
+        """.trimIndent()
+
+        val items = CrestParser.parseListing(Jsoup.parse(html, baseUrl), baseUrl)
+        assertEquals("https://uncutmaza.cc/lazy.jpg", items[0].posterUrl)
+        assertEquals("https://uncutmaza.cc/data-src2.jpg", items[1].posterUrl)
+        assertEquals("https://uncutmaza.cc/src3.jpg", items[2].posterUrl)
+    }
+
+    @Test
+    fun parseDetail_normalizesTitleAndExtractsYearAndMetadataFallbacks() {
+        val html = """
+            <html>
+              <head>
+                <meta name="description" content="Detail description.">
+              </head>
+              <body>
+                <h1 class="entry-title">Download Sample Show Season 2 (2023) 1080p</h1>
+                <img class="video-main-thumb" src="/poster.jpg">
+              </body>
+            </html>
+        """.trimIndent()
+
+        val detail = CrestParser.parseDetail(Jsoup.parse(html, baseUrl), "$baseUrl/show")
+        assertEquals("Sample Show • S2", detail?.title)
+        assertEquals(2023, detail?.year)
+        assertEquals("S2", detail?.season)
+        assertEquals("https://uncutmaza.cc/poster.jpg", detail?.posterUrl)
+        assertEquals("Detail description.", detail?.plot)
+    }
+
+    @Test
+    fun parseVideoSources_collectsQualityRefererSubtitlesAndDeduplicates() {
+        val html = """
+            <html><body>
+              <div class="wps-player__happy-inside">
+                <iframe src="https://ads.example.com/banner"></iframe>
+                <video src="https://ads.example.com/preroll.mp4"></video>
+              </div>
+              <video class="js-fluid-player" poster="/poster.jpg">
+                <source src="https://cdn.example.com/movie-1080p.mp4" type="video/mp4" label="1080p">
+                <source src="https://cdn.example.com/movie-1080p.mp4" type="video/mp4">
+                <source src="https://cdn.example.com/movie-720p.mp4" type="video/mp4" res="720">
+                <source src="https://cdn.example.com/stream.m3u8" type="application/x-mpegURL">
+                <track kind="subtitles" src="/subs/en.vtt" srclang="en" label="English">
+                <track kind="subtitles" src="https://subs.example.com/es.vtt" srclang="es">
+                <track kind="subtitles" src="data:text/vtt;base64,AAA">
+                <track kind="thumbnails" src="/thumbs.vtt">
+              </video>
+              <iframe src="https://embed.example.com/player/1"></iframe>
+            </body></html>
+        """.trimIndent()
+
+        val pageUrl = "$baseUrl/watch/sample"
+        val sources = CrestParser.parseVideoSources(Jsoup.parse(html, pageUrl), pageUrl)
+
+        val direct = sources.filter { it.kind == VideoSourceKind.DIRECT_VIDEO }
+        assertEquals(3, direct.size)
+        assertEquals("https://cdn.example.com/movie-1080p.mp4", direct[0].url)
+        assertEquals(VideoQuality.Q1080, direct[0].quality)
+        assertEquals(pageUrl, direct[0].referer)
+        assertEquals(2, direct[0].subtitles.size)
+        assertEquals("https://uncutmaza.cc/subs/en.vtt", direct[0].subtitles[0].url)
+        assertEquals("en", direct[0].subtitles[0].lang)
+        assertEquals("English", direct[0].subtitles[0].label)
+        assertEquals("https://subs.example.com/es.vtt", direct[0].subtitles[1].url)
+        assertEquals("es", direct[0].subtitles[1].lang)
+
+        assertEquals("https://cdn.example.com/movie-720p.mp4", direct[1].url)
+        assertEquals(VideoQuality.Q720, direct[1].quality)
+
+        assertEquals("https://cdn.example.com/stream.m3u8", direct[2].url)
+        assertEquals("application/x-mpegURL", direct[2].mimeType)
+        assertNull(direct[2].quality)
+
+        val embeds = sources.filter { it.kind == VideoSourceKind.IFRAME_EMBED }
+        assertEquals(1, embeds.size)
+        assertEquals("https://embed.example.com/player/1", embeds[0].url)
+        assertEquals(pageUrl, embeds[0].referer)
+    }
+
+    @Test
+    fun parseListingAndDetailRefuseChallengeHtml() {
+        val html = """
+            <html>
+              <head><title>Just a moment...</title></head>
+              <body>
+                <h1 class="entry-title">Challenge</h1>
+                <a href="/should-not-parse" data-title="Should Not Parse"></a>
+                <iframe src="https://challenge.example/verify"></iframe>
+              </body>
+            </html>
+        """.trimIndent()
+        val doc = Jsoup.parse(html, baseUrl)
+
+        assertTrue(CrestParser.looksLikeChallengePage(doc))
+        assertTrue(CrestParser.parseListing(doc, baseUrl).isEmpty())
+        assertNull(CrestParser.parseDetail(doc, "$baseUrl/item"))
+        assertTrue(CrestParser.parseVideoSources(doc, baseUrl).isEmpty())
+    }
 }

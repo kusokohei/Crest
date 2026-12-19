@@ -47,10 +47,15 @@ object CrestDataSourceSelector {
     fun select(
         network: CrestNetwork,
         htmlBaseUrl: String,
-        credentials: AuthorizedCredentials
+        credentials: AuthorizedCredentials,
+        importedSnapshotProvider: (String) -> ImportedPageSnapshot? = { url -> CrestImportedPages.find(url) }
     ): CrestDataSource {
         return when (resolveMode(credentials)) {
-            DataSourceMode.ORIGINAL_HTML -> HtmlCrestDataSource(network = network, baseUrl = htmlBaseUrl)
+            DataSourceMode.ORIGINAL_HTML -> HtmlCrestDataSource(
+                network = network,
+                baseUrl = htmlBaseUrl,
+                importedSnapshotProvider = importedSnapshotProvider
+            )
             DataSourceMode.AUTHORIZED_API_UNCONFIGURED -> UnconfiguredApiCrestDataSource(
                 apiBaseUrl = credentials.apiBaseUrl.orEmpty()
             )
@@ -88,22 +93,34 @@ class UnconfiguredApiCrestDataSource(
 /**
  * Default HTML-backed data source using [CrestNetwork] and the verified
  * selectors in [CrestParser].
+ *
+ * If the user has imported a page snapshot for the exact canonical URL being requested
+ * (via the visible browser's "Import Current Page" button), that snapshot is parsed
+ * directly and no HTTP request is made. Pages without a matching snapshot keep the
+ * normal HTTP behavior; an unrelated snapshot is never substituted.
  */
 class HtmlCrestDataSource(
     private val network: CrestNetwork,
-    private val baseUrl: String
+    private val baseUrl: String,
+    private val importedSnapshotProvider: (String) -> ImportedPageSnapshot? = { url -> CrestImportedPages.find(url) }
 ) : CrestDataSource {
     override val mode: DataSourceMode = DataSourceMode.ORIGINAL_HTML
 
     override suspend fun fetchHomepage(page: Int): CrestSourceResult<List<ParsedItem>> {
         val pageUrl = if (page <= 1) "${baseUrl.trimEnd('/')}/" else "${baseUrl.trimEnd('/')}/page/$page"
+        findSnapshot(pageUrl)?.let { snapshot ->
+            val items = CrestParser.parseListingHtml(snapshot.html, snapshot.url)
+            return CrestSourceResult.Success(items, snapshotDiagnostic(snapshot))
+        }
         return when (val result = network.fetchHtml(pageUrl)) {
             is CrestFetchResult.Success -> {
                 val items = CrestParser.parseListing(result.asDocument(baseUrl), baseUrl)
                 CrestSourceResult.Success(items, result.diagnostic)
             }
 
-            is CrestFetchResult.Failure -> CrestSourceResult.Failure(result.diagnostic)
+            is CrestFetchResult.Failure -> CrestSourceResult.Failure(
+                withImportHint(result.diagnostic, pageUrl)
+            )
         }
     }
 
@@ -116,13 +133,19 @@ class HtmlCrestDataSource(
                 )
             )
 
+        findSnapshot(searchUrl)?.let { snapshot ->
+            val items = CrestParser.parseListingHtml(snapshot.html, snapshot.url)
+            return CrestSourceResult.Success(items, snapshotDiagnostic(snapshot, isSearchQuery = query))
+        }
         return when (val result = network.fetchHtml(searchUrl, referer = "${baseUrl.trimEnd('/')}/")) {
             is CrestFetchResult.Success -> {
                 val items = CrestParser.parseListing(result.asDocument(baseUrl), baseUrl)
                 CrestSourceResult.Success(items, result.diagnostic)
             }
 
-            is CrestFetchResult.Failure -> CrestSourceResult.Failure(result.diagnostic)
+            is CrestFetchResult.Failure -> CrestSourceResult.Failure(
+                withImportHint(result.diagnostic, searchUrl)
+            )
         }
     }
 
@@ -136,21 +159,37 @@ class HtmlCrestDataSource(
                 )
             )
 
+        findSnapshot(absoluteUrl)?.let { snapshot ->
+            val detail = CrestParser.parseDetailHtml(snapshot.html, snapshot.url)
+                ?: return CrestSourceResult.Failure(
+                    DiagnosticResult(
+                        status = AccessStatus.PARSING_ERROR,
+                        message = "Parsing failed: the imported snapshot did not contain expected detail metadata (h1.entry-title).",
+                        detail = "Re-import this page in Crest Settings → Website Browser after it has finished loading.",
+                        url = CrestAccessDiagnostics.redactSecrets(snapshot.url)
+                    )
+                )
+            return CrestSourceResult.Success(detail, snapshotDiagnostic(snapshot))
+        }
+
         return when (val result = network.fetchHtml(absoluteUrl, referer = "${baseUrl.trimEnd('/')}/")) {
             is CrestFetchResult.Success -> {
                 val detail = CrestParser.parseDetail(result.asDocument(absoluteUrl), absoluteUrl)
                     ?: return CrestSourceResult.Failure(
                         DiagnosticResult(
-                            status = AccessStatus.EMPTY_RESPONSE,
+                            status = AccessStatus.PARSING_ERROR,
                             httpCode = result.response.statusCode,
-                            message = "Detail page did not contain expected metadata (missing h1.entry-title).",
+                            message = "Parsing failed: HTML was fetched successfully, but expected detail metadata (h1.entry-title) was not found.",
+                            detail = "This is a parsing failure, not a network failure. The page layout may have changed or may be a challenge page.",
                             url = CrestAccessDiagnostics.redactSecrets(absoluteUrl)
                         )
                     )
                 CrestSourceResult.Success(detail, result.diagnostic)
             }
 
-            is CrestFetchResult.Failure -> CrestSourceResult.Failure(result.diagnostic)
+            is CrestFetchResult.Failure -> CrestSourceResult.Failure(
+                withImportHint(result.diagnostic, absoluteUrl)
+            )
         }
     }
 
@@ -164,13 +203,65 @@ class HtmlCrestDataSource(
                 )
             )
 
+        findSnapshot(absoluteUrl)?.let { snapshot ->
+            val sources = CrestParser.parseVideoSourcesHtml(snapshot.html, snapshot.url)
+            return CrestSourceResult.Success(sources, snapshotDiagnostic(snapshot))
+        }
+
         return when (val result = network.fetchHtml(absoluteUrl, referer = "${baseUrl.trimEnd('/')}/")) {
             is CrestFetchResult.Success -> {
                 val sources = CrestParser.parseVideoSources(result.asDocument(absoluteUrl), absoluteUrl)
                 CrestSourceResult.Success(sources, result.diagnostic)
             }
 
-            is CrestFetchResult.Failure -> CrestSourceResult.Failure(result.diagnostic)
+            is CrestFetchResult.Failure -> CrestSourceResult.Failure(
+                withImportHint(result.diagnostic, absoluteUrl)
+            )
         }
+    }
+
+    /**
+     * Looks up a snapshot only when its canonical URL matches the requested page URL.
+     */
+    private fun findSnapshot(requestedUrl: String): ImportedPageSnapshot? {
+        val canonical = ImportedPagesStore.canonicalize(requestedUrl) ?: return null
+        val snapshot = importedSnapshotProvider(canonical) ?: return null
+        if (snapshot.url != canonical) return null
+        return snapshot
+    }
+
+    private fun snapshotDiagnostic(
+        snapshot: ImportedPageSnapshot,
+        isSearchQuery: String? = null
+    ): DiagnosticResult {
+        val safeUrl = CrestAccessDiagnostics.redactSecrets(snapshot.url)
+        val type = snapshot.pageType?.displayName ?: "Unidentified page"
+        val importedAt = ImportedPagesStore.formatTimestamp(snapshot.importedAtMillis)
+        val note = if (isSearchQuery != null) {
+            " This is the imported snapshot of the page you opened manually for search " +
+                "\"${CrestAccessDiagnostics.redactSecrets(isSearchQuery).take(100)}\"; CloudStream's " +
+                "automatic search does not browse the site for you."
+        } else {
+            ""
+        }
+        return DiagnosticResult(
+            status = AccessStatus.OK_HTML,
+            message = "Loaded imported page snapshot ($type).",
+            detail = "Source: user-imported WebView snapshot of $safeUrl imported at $importedAt " +
+                "(${snapshot.html.length} chars). No live HTTP request was made and no browser " +
+                "cookies or tokens were used.$note",
+            url = safeUrl
+        )
+    }
+
+    private fun withImportHint(diagnostic: DiagnosticResult, requestedUrl: String): DiagnosticResult {
+        val canonical = ImportedPagesStore.canonicalize(requestedUrl)
+            ?: CrestParser.normalizeUrl(requestedUrl, baseUrl)
+            ?: requestedUrl
+        val hint = "No imported page snapshot matches ${CrestAccessDiagnostics.redactSecrets(canonical)}. " +
+            "Open Crest Settings → Website Browser → Open UncutMaza Website, complete Cloudflare " +
+            "verification manually, navigate to this exact page, and press Import Current Page."
+        val detail = listOfNotNull(diagnostic.detail, hint).joinToString(" ")
+        return diagnostic.copy(detail = detail)
     }
 }

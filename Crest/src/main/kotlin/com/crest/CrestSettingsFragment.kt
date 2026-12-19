@@ -38,14 +38,30 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
         val existing = CrestSettings.readCredentials()
         val pad = (16 * resources.displayMetrics.density).toInt()
 
+        fun sectionHeader(title: String): TextView = TextView(ctx).apply {
+            text = title
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, pad, 0, 4)
+        }
+
+        fun helperText(message: String): TextView = TextView(ctx).apply {
+            text = message
+            textSize = 12f
+            setPadding(0, 0, 0, pad / 2)
+        }
+
         val container = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
         }
 
+        // ---- Connection ----
+        container.addView(sectionHeader("CONNECTION"))
+
         val activeModeText = TextView(ctx).apply {
             textSize = 13f
-            setPadding(0, 0, 0, pad / 2)
+            setPadding(0, 0, 0, pad / 4)
         }
 
         fun updateModeLabel() {
@@ -62,15 +78,98 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
 
         val statusLabel = TextView(ctx).apply {
             text = "Connection Status"
-            textSize = 14f
+            textSize = 13f
+            setPadding(0, pad / 4, 0, 0)
         }
         val statusText = TextView(ctx).apply {
             text = CrestSettings.getLastStatus()
-            setPadding(0, 4, 0, pad / 2)
+            setPadding(0, 4, 0, pad / 4)
         }
+        val challengeNote = helperText(
+            "An HTTP 403 response with CF-Mitigated: challenge means Cloudflare blocked the " +
+                "request before the site's HTML was returned. That is an access failure, not a " +
+                "parsing failure. Crest reports it accurately and does not bypass challenges."
+        )
 
         // Only the latest sanitized traffic record is kept; no request history is retained.
         var latestTraffic: String? = CrestSettings.getLastTraffic()
+
+        // ---- Website Browser (manual page import) ----
+        CrestImportedPages.init(ctx)
+        container.addView(sectionHeader("WEBSITE BROWSER"))
+
+        val browserNote = helperText(
+            "Opens $SITE_HOME_URL in a visible browser. Complete Cloudflare verification and " +
+                "browse manually, then press Import Current Page inside the browser. Imported " +
+                "snapshots are used only for the exact page URL you imported; no browser cookies " +
+                "are copied into Crest's HTTP client. Snapshots expire after 24 hours (maximum " +
+                "${ImportedPagesStore.MAX_SNAPSHOTS} pages)."
+        )
+
+        val lastImportedText = TextView(ctx).apply {
+            textSize = 12f
+            setPadding(0, pad / 4, 0, pad / 4)
+        }
+
+        fun refreshLastImported() {
+            val last = CrestImportedPages.lastImported()
+            lastImportedText.text = if (last == null) {
+                "Last imported page: (none)"
+            } else {
+                buildString {
+                    append("Last imported page: ")
+                    append(CrestAccessDiagnostics.redactSecrets(last.url))
+                    append('\n')
+                    append("Type: ")
+                    append(last.pageType?.displayName ?: "Unidentified page")
+                    append('\n')
+                    append("Imported: ")
+                    append(ImportedPagesStore.formatTimestamp(last.importedAtMillis))
+                    append(" (")
+                    append(last.htmlChars)
+                    append(" chars)")
+                }
+            }
+        }
+        refreshLastImported()
+
+        fun openWebsiteBrowser() {
+            val dialog = CrestWebsiteWebViewDialog().apply {
+                onSnapshotChanged = {
+                    refreshLastImported()
+                }
+            }
+            val manager = activity?.supportFragmentManager ?: return
+            if (manager.isStateSaved) return
+            dialog.show(manager, "CrestWebsiteWebViewDialog")
+        }
+
+        val openBrowserButton = Button(ctx).apply {
+            text = "Open UncutMaza Website"
+            setOnClickListener { openWebsiteBrowser() }
+        }
+
+        val clearImportedButton = Button(ctx).apply {
+            text = "Clear Imported Pages"
+            setOnClickListener {
+                AlertDialog.Builder(ctx)
+                    .setTitle("Clear imported pages?")
+                    .setMessage(
+                        "This removes all user-imported page snapshots stored by Crest. " +
+                            "Saved API settings are not affected."
+                    )
+                    .setPositiveButton("Clear") { _, _ ->
+                        CrestImportedPages.clear()
+                        refreshLastImported()
+                        Toast.makeText(ctx, "Imported pages cleared", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        }
+
+        // ---- Actions ----
+        container.addView(sectionHeader("ACTIONS"))
 
         val detailsText = TextView(ctx).apply {
             text = latestTraffic ?: "No sanitized traffic diagnostic available yet."
@@ -108,49 +207,39 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
             }
         }
 
-        val htmlSectionLabel = TextView(ctx).apply {
-            text = "Original HTML Source: ${CrestProvider.DEFAULT_MAIN_URL}"
-            textSize = 13f
-            setPadding(0, pad / 2, 0, 4)
-        }
-
-        val apiSectionLabel = TextView(ctx).apply {
-            text = "Authorized API Source (Optional)"
-            textSize = 13f
-            setPadding(0, pad / 2, 0, 4)
-        }
-
-        val noteText = TextView(ctx).apply {
-            text = "API Key and Bearer Token are sent ONLY to the Authorized API base URL origin " +
-                "(never to the original HTML site). Do not enter Cloudflare clearance cookies. " +
-                "Stored in app-private SharedPreferences (not plugin-encrypted)."
-            textSize = 12f
-            setPadding(0, 0, 0, pad / 2)
-        }
-
         val apiUrlInput = EditText(ctx).apply {
-            hint = "Authorized API base URL (optional)"
+            hint = "Authorized API base URL (https:// required)"
             setText(existing.apiBaseUrl.orEmpty())
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
         }
 
         val apiKeyInput = EditText(ctx).apply {
             hint = "Authorized API key (optional)"
             setText(existing.apiKey.orEmpty())
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
         }
 
         val tokenInput = EditText(ctx).apply {
             hint = "Authorized Bearer token (optional)"
             setText(existing.bearerToken.orEmpty())
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
         }
 
         val testButton = Button(ctx).apply {
             text = "Test Connection"
             setOnClickListener {
-                isEnabled = false
                 val apiUrl = apiUrlInput.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                if (apiUrl != null && !CrestNetwork.isValidHttpsUrl(apiUrl)) {
+                    statusText.text = "[Authorized API Source]\n" +
+                        "Authorized API base URL must be a valid HTTPS URL without embedded credentials. " +
+                        "No credentials were sent."
+                    return@setOnClickListener
+                }
+
+                isEnabled = false
                 val targetUrl = apiUrl ?: CrestProvider.DEFAULT_MAIN_URL
                 val testedMode = if (apiUrl != null) {
                     "Authorized API Source"
@@ -186,31 +275,57 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
             }
         }
 
+        // ---- Authorized API ----
+        val apiSectionLabel = sectionHeader("AUTHORIZED API (OPTIONAL)")
+
+        val noteText = helperText(
+            "HTTPS is required. API Key and Bearer Token are sent ONLY to the configured " +
+                "Authorized API origin (never to the original HTML site). Browser login does not " +
+                "authenticate this separate HTTP client. Do not enter Cloudflare clearance cookies. " +
+                "Stored in app-private SharedPreferences (not plugin-encrypted)."
+        )
+
         val clearButton = Button(ctx).apply {
             text = "Clear Settings"
             setOnClickListener {
-                CrestSettings.clear()
-                apiUrlInput.setText("")
-                apiKeyInput.setText("")
-                tokenInput.setText("")
-                updateModeLabel()
-                statusText.text = "Settings cleared. Active mode reverted to Original HTML Source."
-                latestTraffic = null
-                detailsText.text = "No sanitized traffic diagnostic available yet."
-                detailsText.visibility = View.GONE
-                detailsButton.text = "Show Technical Details"
-                Toast.makeText(ctx, "Crest settings cleared", Toast.LENGTH_SHORT).show()
+                AlertDialog.Builder(ctx)
+                    .setTitle("Clear Crest settings?")
+                    .setMessage(
+                        "This removes the saved API URL, API key, Bearer token, and last " +
+                            "diagnostics. Imported pages are cleared separately with " +
+                            "\"Clear Imported Pages\". The website itself is not changed."
+                    )
+                    .setPositiveButton("Clear") { _, _ ->
+                        CrestSettings.clear()
+                        apiUrlInput.setText("")
+                        apiKeyInput.setText("")
+                        tokenInput.setText("")
+                        updateModeLabel()
+                        statusText.text =
+                            "Settings cleared. Active mode reverted to Original HTML Source."
+                        latestTraffic = null
+                        detailsText.text = "No sanitized traffic diagnostic available yet."
+                        detailsText.visibility = View.GONE
+                        detailsButton.text = "Show Technical Details"
+                        Toast.makeText(ctx, "Crest settings cleared", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
             }
         }
 
         container.addView(activeModeText)
         container.addView(statusLabel)
         container.addView(statusText)
+        container.addView(challengeNote)
+        container.addView(browserNote)
+        container.addView(openBrowserButton)
+        container.addView(lastImportedText)
+        container.addView(clearImportedButton)
         container.addView(testButton)
+        container.addView(copyButton)
         container.addView(detailsButton)
         container.addView(detailsText)
-        container.addView(copyButton)
-        container.addView(htmlSectionLabel)
         container.addView(apiSectionLabel)
         container.addView(noteText)
         container.addView(apiUrlInput)
@@ -243,5 +358,9 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
     override fun onDestroyView() {
         uiScope.cancel()
         super.onDestroyView()
+    }
+
+    companion object {
+        private const val SITE_HOME_URL = ImportedPagesStore.SITE_HOME_URL
     }
 }

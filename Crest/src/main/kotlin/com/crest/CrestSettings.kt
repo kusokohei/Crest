@@ -76,6 +76,11 @@ object CrestSettings {
             return "Cloudflare challenge-clearance cookies are not accepted."
         }
 
+        val trimmedUrl = apiBaseUrl?.trim().orEmpty()
+        if (trimmedUrl.isNotEmpty() && !CrestNetwork.isValidHttpsUrl(trimmedUrl)) {
+            return "Authorized API base URL must be a valid HTTPS URL without embedded credentials."
+        }
+
         val s = store ?: return "Settings storage is not initialized."
         s.putString(KEY_API_BASE_URL, apiBaseUrl?.trim().orEmpty())
         s.putString(KEY_API_KEY, apiKey?.trim().orEmpty())

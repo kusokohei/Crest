@@ -5,6 +5,7 @@ import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.SearchQuality
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
@@ -12,6 +13,7 @@ import com.lagradost.cloudstream3.mainPageOf
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
+import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
@@ -19,7 +21,8 @@ import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 
 class CrestProvider(
-    private val network: CrestNetwork = CrestNetwork.default()
+    private val network: CrestNetwork = CrestNetwork.default(),
+    private val importedSnapshotProvider: (String) -> ImportedPageSnapshot? = { url -> CrestImportedPages.find(url) }
 ) : MainAPI() {
     override var mainUrl = DEFAULT_MAIN_URL
     override var name = "Crest"
@@ -34,7 +37,8 @@ class CrestProvider(
         get() = CrestDataSourceSelector.select(
             network = network,
             htmlBaseUrl = mainUrl,
-            credentials = CrestSettings.readCredentials()
+            credentials = CrestSettings.readCredentials(),
+            importedSnapshotProvider = importedSnapshotProvider
         )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -116,6 +120,11 @@ class CrestProvider(
 
         var foundAny = false
         for (source in sources) {
+            // Emit only subtitles that were actually present as <track> data on the page.
+            for (subtitle in source.subtitles) {
+                subtitleCallback(newSubtitleFile(subtitle.lang, subtitle.url))
+            }
+
             when (source.kind) {
                 VideoSourceKind.DIRECT_VIDEO -> {
                     val linkType = detectLinkType(source)
@@ -125,17 +134,25 @@ class CrestProvider(
                         url = source.url,
                         type = linkType
                     ) {
-                        referer = "$mainUrl/"
-                        quality = Qualities.Unknown.value
+                        referer = source.referer ?: "$mainUrl/"
+                        quality = source.quality?.height ?: Qualities.Unknown.value
+                        headers = source.headers
                     }
                     callback(link)
                     foundAny = true
                 }
 
                 VideoSourceKind.IFRAME_EMBED -> {
-                    if (loadExtractor(source.url, "$mainUrl/", subtitleCallback, callback)) {
-                        foundAny = true
-                    }
+                    // Let CloudStream's extractors resolve iframe embeds; do not treat an
+                    // iframe URL as a direct video file. Returned links keep their own
+                    // referer, headers, quality, and link type.
+                    val resolved = loadExtractor(
+                        source.url,
+                        source.referer ?: "$mainUrl/",
+                        subtitleCallback,
+                        callback
+                    )
+                    if (resolved) foundAny = true
                 }
             }
         }
@@ -149,6 +166,18 @@ class CrestProvider(
             type = TvType.Movie
         ) {
             posterUrl = this@toSearchResponse.posterUrl
+            quality = this@toSearchResponse.quality?.let { toSearchQuality(it) }
+        }
+    }
+
+    private fun toSearchQuality(quality: VideoQuality): SearchQuality {
+        return when (quality) {
+            VideoQuality.Q2160 -> SearchQuality.FourK
+            VideoQuality.Q1440 -> SearchQuality.HD
+            VideoQuality.Q1080 -> SearchQuality.HD
+            VideoQuality.Q720 -> SearchQuality.SD
+            VideoQuality.Q480 -> SearchQuality.SD
+            VideoQuality.Q360 -> SearchQuality.SD
         }
     }
 

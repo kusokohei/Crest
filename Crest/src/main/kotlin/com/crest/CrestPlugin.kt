@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class CrestPlugin : Plugin() {
     override fun load(context: Context) {
         CrestSettings.init(context)
+        CrestImportedPages.init(context)
         registerMainAPI(CrestProvider())
 
         openSettings = { ctx ->

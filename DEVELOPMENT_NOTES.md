@@ -1,28 +1,50 @@
 # Development Notes — Crest
 
-## Completed
-- **Phase 1 — Reference inspection:** Inspected `KSHITIJ8473/raghav` (`master`) and `recloudstream/TestPlugins` (`master`), compared AGP/Kotlin/CloudStream/Jackson versions, and checked the local Windows environment.
-- **Phase 2 — Project scaffold & CI:** Created the single-provider `Crest` project in `c:\crest`, official Gradle `8.12` wrapper, `repo.json`, and GitHub Actions workflow (`.github/workflows/build.yml`) publishing safely to the `builds` branch (no force-push).
-- **Phase 3 — Verified HTML parser:** Implemented `CrestParser.kt` (unchanged by the networking upgrade) and `CrestParserTest.kt` (9 JUnit tests).
-- **Phase 4 — Networking, Diagnostics & Settings Upgrade:**
-  - `CrestAccessDiagnostics.kt`: pure-Kotlin classifier for HTTP 200 HTML, Cloudflare challenge pages (without assuming all 403/503 are Cloudflare), HTTP 403/429/503/other errors, empty responses, unexpected JSON, timeouts, network errors, secret redaction, and `cf_clearance` / `__cf_bm` rejection.
-  - `CrestNetwork.kt`: centralized HTTPS layer wrapping CloudStream's `app.get(...)` behind an injectable `CrestHttpTransport` for deterministic unit testing, consistent headers, redirects, timeouts, and optional authorized API credentials.
-  - `CrestDataSource.kt`: `CrestDataSource` interface + `HtmlCrestDataSource` keeping homepage, search, detail, and video source retrieval independent for future authorized JSON API support.
-  - `CrestSettings.kt` & `CrestSettingsFragment.kt`: CloudStream `openSettings` dialog with connection status, **Test Connection** button, optional authorized API base URL / API key / Bearer token fields, and **Clear Settings** button.
-  - `CrestPlugin.kt` & `CrestProvider.kt`: wired to `CrestSettings` and `HtmlCrestDataSource`; `Crest/build.gradle.kts` bumped to `version = 2`.
-  - `CrestNetworkTest.kt`: 8 deterministic unit test methods covering HTTP 200, Cloudflare challenge detection, 403/429/503/404, empty body, unexpected JSON, timeouts, secret redaction, challenge-cookie rejection, and mocked `HtmlCrestDataSource` operations.
+## Version history
+
+### v4.1 — Manual WebView page import (version kept at 4)
+- Added `CrestWebsiteWebViewDialog.kt`: visible WebView browser at fixed initial URL `https://uncutmaza.cc/`; JavaScript and DOM storage enabled for normal manual browsing; loading indicator, page title, URL label, Back, Reload, **Import Current Page**, and Close controls; safe WebView cleanup on dismiss/destroy; navigation restricted to the UncutMaza HTTPS site with unsafe schemes rejected; SSL errors cancelled. It never reads or exports cookies, never touches `cf_clearance`, and never automates CAPTCHA/verification interaction.
+- Added `CrestJavascriptResult.decodeString` for decoding the JSON string returned by `WebView.evaluateJavascript` when reading `document.documentElement.outerHTML` on explicit user action.
+- Added `CrestImportedPages.kt`:
+  - `ImportedPagesStore` with injectable `ImportedPageStorage` and clock for deterministic tests.
+  - Canonical HTTPS-only URL validation for `uncutmaza.cc` (`www.` folded to apex, default port only, no user-info/fragment/control chars).
+  - Import validation: rejects non-HTML, empty, oversized (>1,500,000 chars), invalid-origin, and unfinished Cloudflare verification pages; detects page type (`LISTING`, `SEARCH`, `DETAIL`, or null).
+  - Bounded store: max 8 snapshots (oldest evicted), 24-hour expiration, exact-URL lookup, refresh-by-reimport. Stores canonical URL, HTML, timestamp, page type in app-private files under `filesDir/crest_imported_pages`. No cookies or tokens.
+  - `CrestImportedPages` process-wide access point initialized in `CrestPlugin.load`.
+- `CrestParser.kt`: added `parseListingHtml`, `parseDetailHtml`, `parseVideoSourcesHtml` entry points that parse already-obtained HTML without a network request, reusing the existing parsing/selector/normalization/dedup logic. Refined `looksLikeChallengePage` to strong interstitial markers only (title markers, `__cf_chl_`, `cf-browser-verification`, "enable javascript and cookies to continue") so a normal rendered page containing Cloudflare's `challenge-platform` detection script is not falsely rejected; the HTTP classifier still uses the full marker set plus headers.
+- `CrestDataSource.kt`: `HtmlCrestDataSource` now checks an injected snapshot provider for an exact canonical-URL match before making an HTTP request; homepage, search, detail, and video-source retrieval all reuse parsed snapshot HTML. When no snapshot matches, normal network behavior and diagnostics are preserved and a clear hint about importing the page is appended to failure details. Snapshots are never substituted across URLs.
+- `CrestProvider.kt`: accepts an `importedSnapshotProvider` and passes it through `CrestDataSourceSelector` to the HTML data source (defaults to `CrestImportedPages.find`).
+- `CrestSettingsFragment.kt`: added **WEBSITE BROWSER** section with Open UncutMaza Website, last imported page/type/timestamp, and Clear Imported Pages (with confirmation); existing Connection, Actions, Technical Details, and Authorized API sections preserved.
+- Added `CrestImportedPagesTest.kt` (15 tests) covering origin/URL canonicalization, JS result decoding, import validation (empty/non-HTML/challenge), listing/search/detail import and page-type detection, exact URL matching, non-substitution, expiration, storage limits/eviction/oversize rejection, refresh, clear, snapshot-based data source access without network calls, missing-import diagnostics, imported snapshot parsing failure, referer/no-cookie behavior, selector wiring, and the global store.
+
+### v4 — Parser, source extraction, security, and Settings upgrade
+- Added `CrestTitleNormalizer.kt`: independent Unicode-normalizing title cleanup, `Download` prefix removal, technical quality/encoding stripping, technical-only bracket removal, year preservation, season/episode extraction, and explicit resolution classification (`VideoQuality`).
+- `CrestParser.kt`:
+  - Listing titles are normalized; season/episode/year/quality metadata is preserved.
+  - Challenge HTML is conservatively refused before listing/detail/source parsing.
+  - Detail metadata uses confirmed selectors and year extraction from the normalized title.
+  - Video sources collect explicit quality, referer, MIME type, and real `<track>` subtitles; ad overlays are excluded; duplicate URLs are removed.
+- `CrestProvider.kt`: maps source quality, emits subtitle files when present, preserves direct-source referer/headers, and lets CloudStream extractors resolve iframe embeds while preserving their returned metadata.
+- `CrestDataSource.kt`: missing detail metadata is classified as `PARSING_ERROR` (HTML fetched, parsing failed), distinct from network/challenge failures.
+- `CrestNetwork.kt`: Authorized API base URLs must be valid HTTPS URLs without embedded user-info; credentials are never attached to non-HTTPS origins; `CancellationException` now propagates.
+- `CrestSettings.kt`: rejects non-HTTPS/malformed API base URLs on save.
+- `CrestSettingsFragment.kt`: reorganized into Connection, Actions, and Authorized API sections; added challenge explanation, collapsed Technical Details, Copy Diagnostics, password-style fields, HTTPS hint, and confirmation before clearing settings.
+- Tests expanded with deterministic local HTML fixtures covering title normalization, year/season preservation, lazy thumbnails, SVG rejection, relative URLs, detail metadata, source quality/subtitles, duplicate removal, ad exclusion, challenge refusal, HTTPS-only API validation, credential isolation, cancellation propagation, redaction, and settings persistence.
+
+### Earlier versions
+- **v1:** Project scaffold, Gradle wrapper `8.12`, CI publishing to `builds` branch, initial parser tests.
+- **v2:** Networking/diagnostics/settings foundation and HTML data source.
+- **v3:** API credential origin scoping, source selector, safe redirects, sanitized traffic diagnostics, v4 version bump commit history.
 
 ## Security & architecture limitations
-- **No anti-bot bypass:** Crest does not solve CAPTCHAs, harvest/replay Cloudflare clearance cookies, spoof browser fingerprints, or rotate proxies.
-- **Settings storage:** `CrestSettings` uses standard Android app-private `SharedPreferences` (`MODE_PRIVATE`), which is **not** hardware-encrypted by the plugin (omitting extra crypto libraries to keep the `.cs3` small and dependency-free).
-- **Authorized JSON API:** `CrestDataSource` is ready for a future authorized JSON API implementation once the website owner provides documented endpoints and JSON schemas. No API endpoints or fields were invented.
+- **No anti-bot bypass:** Crest does not solve CAPTCHAs/Turnstile, harvest/replay Cloudflare clearance cookies, spoof fingerprints, use headless challenge solvers, or rotate proxies. The visible WebView is for manual browsing by the user; HTML is exported only when the user presses Import Current Page, and WebView cookies are never transferred to `CrestNetwork` or media requests.
+- **Manual navigation required:** CloudStream search and browse do not drive the WebView. Homepage, search-results, and detail pages must be imported manually at the exact canonical URL; search only resolves an already-imported `?s=...` page.
+- **Live access:** `https://uncutmaza.cc` currently returns `HTTP 403` with `CF-Mitigated: challenge` to ordinary requests. Diagnostics report this; live provider browsing remains blocked until the site owner allows read-only requests or provides an authorized API.
+- **Settings storage:** standard Android app-private `SharedPreferences` (`MODE_PRIVATE`) is sandboxed but not hardware-encrypted by the plugin.
+- **Authorized JSON API:** data source intentionally unconfigured until documented endpoint paths and JSON schema are supplied. No endpoints or fields are invented.
+- **Series/episode data:** no confirmed episode-list markup is currently documented, so Crest does not fabricate episodes; detail pages load as single movie-style entries with preserved season markers where present.
+- **Local build environment:** Gradle 8.12 fails with Java `27.0.1.1` version parsing; use JDK 17 (`JAVA_HOME`) and Android SDK API 35 (`ANDROID_HOME`).
 
-## Build verification status
-- **Previous CI build (v1):** Passed on GitHub Actions (`:Crest:testDebugUnitTest`, `make makePluginsJson`, published `Crest.cs3` and `plugins.json` to `builds` branch).
-- **Networking upgrade (v2):** Not yet pushed or built — run `git status`, commit, and push to trigger GitHub Actions and verify both `CrestParserTest` and `CrestNetworkTest`.
-
-## Next steps
-1. Review local changes with `git status` / `git diff`.
-2. Commit and push to `main` to trigger GitHub Actions (`:Crest:testDebugUnitTest` and `make makePluginsJson`).
-3. Update `Crest` in CloudStream and check the new **Crest Settings** dialog (**Test Connection** button).
-4. On the website owner side, either allow standard HTTPS requests to read-only catalogue endpoints or provide a documented authorized JSON API.
+## Verification
+- Run `.\gradlew.bat test`, `.\gradlew.bat :Crest:assembleDebug`, `.\gradlew.bat :Crest:make`, and `.\gradlew.bat make makePluginsJson` with JDK 17 and Android SDK API 35.
+- Do not commit or push until changes are reviewed; CI will publish `Crest.cs3` and `plugins.json` to the `builds` branch on push to `main`.

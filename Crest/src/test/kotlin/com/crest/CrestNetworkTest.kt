@@ -1,5 +1,6 @@
 package com.crest
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -311,7 +312,9 @@ class CrestNetworkTest {
 
         val detail = source.fetchDetail("$baseUrl/detail")
         assertTrue(detail is CrestSourceResult.Failure)
-        assertEquals(AccessStatus.EMPTY_RESPONSE, (detail as CrestSourceResult.Failure).diagnostic.status)
+        val detailDiagnostic = (detail as CrestSourceResult.Failure).diagnostic
+        assertEquals(AccessStatus.PARSING_ERROR, detailDiagnostic.status)
+        assertTrue(detailDiagnostic.message.contains("parsing", ignoreCase = true))
     }
 
     @Test
@@ -751,5 +754,160 @@ class CrestNetworkTest {
         CrestSettings.clear()
         assertNull(CrestSettings.getLastTraffic())
         assertEquals("Not tested yet.", CrestSettings.getLastStatus())
+    }
+
+    @Test
+    fun apiCredentials_areNeverAttachedToHttpOrInvalidApiBaseUrls() = runBlocking {
+        val capturedHeaders = mutableListOf<Map<String, String>>()
+        val transport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                capturedHeaders.add(headers)
+                return HttpResponseSnapshot(
+                    url = url,
+                    statusCode = 200,
+                    contentType = "text/html",
+                    body = "<html><body>ok</body></html>"
+                )
+            }
+        }
+
+        val httpNetwork = CrestNetwork(
+            transport = transport,
+            credentialsProvider = {
+                AuthorizedCredentials(
+                    apiBaseUrl = "http://api.example.com",
+                    apiKey = "secret-key",
+                    bearerToken = "secret-token"
+                )
+            }
+        )
+        httpNetwork.fetchHtml("http://api.example.com/v1/catalog")
+        assertNull(capturedHeaders.last()["X-API-Key"])
+        assertNull(capturedHeaders.last()["Authorization"])
+
+        val userInfoNetwork = CrestNetwork(
+            transport = transport,
+            credentialsProvider = {
+                AuthorizedCredentials(
+                    apiBaseUrl = "https://user:pass@api.example.com",
+                    apiKey = "secret-key",
+                    bearerToken = "secret-token"
+                )
+            }
+        )
+        userInfoNetwork.fetchHtml("https://user:pass@api.example.com/v1/catalog")
+        assertNull(capturedHeaders.last()["X-API-Key"])
+        assertNull(capturedHeaders.last()["Authorization"])
+    }
+
+    @Test
+    fun settings_rejectsNonHttpsAndUserInfoApiBaseUrls() {
+        val data = mutableMapOf<String, String>()
+        val fakeStore = object : CrestKeyValueStore {
+            override fun getString(key: String): String? = data[key]
+            override fun putString(key: String, value: String) {
+                data[key] = value
+            }
+            override fun clear() {
+                data.clear()
+            }
+        }
+        CrestSettings.initForTest(fakeStore)
+
+        val plainHttpError = CrestSettings.saveCredentials(
+            apiBaseUrl = "http://api.example.com",
+            apiKey = "key123",
+            bearerToken = null
+        )
+        assertTrue(plainHttpError != null)
+        assertNull(CrestSettings.readCredentials().apiBaseUrl)
+
+        val userInfoError = CrestSettings.saveCredentials(
+            apiBaseUrl = "https://user:pass@api.example.com",
+            apiKey = "key123",
+            bearerToken = null
+        )
+        assertTrue(userInfoError != null)
+        assertNull(CrestSettings.readCredentials().apiBaseUrl)
+
+        val ok = CrestSettings.saveCredentials(
+            apiBaseUrl = "https://api.example.com",
+            apiKey = "key123",
+            bearerToken = "tok123"
+        )
+        assertNull(ok)
+        assertEquals("https://api.example.com", CrestSettings.readCredentials().apiBaseUrl)
+    }
+
+    @Test
+    fun networkFetchHtml_propagatesCancellationException() = runBlocking {
+        val transport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                throw CancellationException("cancelled by caller")
+            }
+        }
+
+        var caught: CancellationException? = null
+        try {
+            CrestNetwork(transport).fetchHtml("$baseUrl/")
+        } catch (e: CancellationException) {
+            caught = e
+        }
+        assertTrue("CancellationException must not be converted into a failure result", caught != null)
+        assertEquals("cancelled by caller", caught?.message)
+    }
+
+    @Test
+    fun dataSource_distinguishesNetworkChallengeFromParsingFailure() = runBlocking {
+        val challengeTransport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                return HttpResponseSnapshot(
+                    url = url,
+                    statusCode = 403,
+                    contentType = "text/html",
+                    body = "<html><body>blocked</body></html>",
+                    headers = mapOf("CF-Mitigated" to "challenge")
+                )
+            }
+        }
+        val challengeSource = HtmlCrestDataSource(CrestNetwork(challengeTransport), baseUrl)
+        val challenge = challengeSource.fetchHomepage(1)
+        assertTrue(challenge is CrestSourceResult.Failure)
+        assertEquals(AccessStatus.CHALLENGE_PAGE, (challenge as CrestSourceResult.Failure).diagnostic.status)
+
+        val parsingTransport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                return HttpResponseSnapshot(
+                    url = url,
+                    statusCode = 200,
+                    contentType = "text/html",
+                    body = "<html><body><p>No title metadata</p></body></html>"
+                )
+            }
+        }
+        val parsingSource = HtmlCrestDataSource(CrestNetwork(parsingTransport), baseUrl)
+        val parsing = parsingSource.fetchDetail("$baseUrl/item")
+        assertTrue(parsing is CrestSourceResult.Failure)
+        assertEquals(AccessStatus.PARSING_ERROR, (parsing as CrestSourceResult.Failure).diagnostic.status)
     }
 }

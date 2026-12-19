@@ -1,41 +1,95 @@
 # Crest — CloudStream Extension
 
-Minimal single-provider CloudStream extension project for **Crest** (`com.crest`).
+Single-provider CloudStream extension project for **Crest** (`com.crest`), fixed to the original website:
 
-> **Status:** Project skeleton created. Real HTML/API parsing selectors for `https://uncutmaza.cc` have **not** been invented yet because the site could not be reached from the build environment.
+- Main site: `https://uncutmaza.cc`
+- Search: `https://uncutmaza.cc/?s={query}`
+
+> **Status:** Crest v4.1 — parser, source extraction, diagnostics, security, Settings upgrades, and **manual WebView page import** are implemented and covered by local deterministic unit tests. The live website currently responds to ordinary HTTP requests with `HTTP 403` and `CF-Mitigated: challenge`. Crest reports that accurately and **does not** bypass Cloudflare challenges. A visible browser in Settings lets you complete verification manually and explicitly import the current page for Crest to parse.
+
+## Features
+
+- **Listing/search parsing:** confirmed card selector `a[data-title]`, thumbnail priority `data-lazy-src` → `data-src` → `src`, SVG/data placeholder rejection, relative URL resolution, duplicate removal, and metadata extraction (duration, views, rating, HD indicator).
+- **Title normalization:** independent helper `CrestTitleNormalizer` removes leading `Download` prefixes and technical quality/encoding tags, normalizes Unicode and separators, removes only technical bracket metadata, and preserves meaningful words, years, and season/episode information.
+- **Detail metadata:** `h1.entry-title`, `meta[property="og:image"]` → valid `video[poster]` → valid thumbnail, and `meta[name="description"]`. Challenge or challenge-marked HTML is refused by the parser as defense in depth.
+- **Video source discovery:** `<video src>`, nested `<source src>`, standalone `video source[src]`, and `<iframe src>`. Advertising overlays are ignored. Duplicate URLs are removed. Direct sources carry referer and explicit quality; `<track>` subtitle data is collected when present. Iframe embeds are resolved through CloudStream extractors rather than treated as direct video files.
+- **Networking/security:** same-origin API credential scoping, HTTPS-only Authorized API base URLs, credential stripping on cross-origin redirects, manual redirect loop/limit protection for credentialed requests, coroutine cancellation propagation, and redacted diagnostics.
+- **Sanitized diagnostics:** only method, redacted URLs, status, Content-Type, Server, CF-Mitigated, CF-Ray, manual redirect hops, and classification are recorded. Cookies, clearance tokens, authorization values, API keys, and session credentials are never logged or exported.
+- **Manual WebView page import:** a visible browser (`CrestWebsiteWebViewDialog`) opens `https://uncutmaza.cc/` for manual Cloudflare verification and normal browsing. Pressing **Import Current Page** reads the rendered `document.documentElement.outerHTML` via `evaluateJavascript`, validates the current URL is on the UncutMaza HTTPS site, and stores a bounded snapshot (canonical URL, HTML, timestamp, detected page type) in app-private files. No cookies, `cf_clearance`, or authentication tokens are read, exported, or replayed.
+- **Settings:** Connection, Website Browser, Actions, and Authorized API sections; Open UncutMaza Website; last imported page and timestamp; Clear Imported Pages; Test Connection; Copy Diagnostics; collapsed Technical Details; password-style credential fields; HTTPS requirement; challenge explanation; confirmation before clearing settings.
 
 ## Structure
 
-- `settings.gradle.kts` — Configures Gradle and includes the `Crest` module.
-- `build.gradle.kts` — Shared Android/Kotlin/CloudStream Gradle config (`AGP 8.7.3`, `Kotlin 2.1.0`, `compileSdk 35`, `minSdk 21`, Jackson pinned to `2.13.1`).
-- `Crest/build.gradle.kts` — Plugin metadata (version, description, authors, status, TV types, language).
-- `Crest/src/main/kotlin/com/crest/CrestPlugin.kt` — `@CloudstreamPlugin` entry point that registers `CrestProvider`.
-- `Crest/src/main/kotlin/com/crest/CrestProvider.kt` — `MainAPI` implementation.
-- `Crest/src/main/kotlin/com/crest/CrestParser.kt` — Plain Jsoup parsing & URL normalization helpers (kept separate for unit testing).
-- `Crest/src/test/kotlin/com/crest/CrestParserTest.kt` — Deterministic JUnit tests.
+- `settings.gradle.kts` — Gradle settings and module inclusion.
+- `build.gradle.kts` — Shared Android/Kotlin/CloudStream configuration (`AGP 8.7.3`, `Kotlin 2.4.0`, `compileSdk 35`, `minSdk 21`, Jackson pinned to `2.13.1`).
+- `Crest/build.gradle.kts` — Plugin metadata (version `4`, description, authors, status, TV types, language).
+- `Crest/src/main/kotlin/com/crest/CrestPlugin.kt` — `@CloudstreamPlugin` entry point registering `CrestProvider` and settings.
+- `Crest/src/main/kotlin/com/crest/CrestProvider.kt` — `MainAPI` integration, quality mapping, subtitle emission, extractor integration.
+- `Crest/src/main/kotlin/com/crest/CrestParser.kt` — Plain Jsoup parsing, HTML-string entry points (`parseListingHtml`, `parseDetailHtml`, `parseVideoSourcesHtml`), and URL normalization helpers.
+- `Crest/src/main/kotlin/com/crest/CrestWebsiteWebViewDialog.kt` — Visible manual-browsing WebView dialog with Back/Reload/Import Current Page/Close controls, URL/origin restrictions, and lifecycle cleanup.
+- `Crest/src/main/kotlin/com/crest/CrestImportedPages.kt` — Canonical URL validation, import validation, bounded/expiring snapshot store, app-private file storage.
+- `Crest/src/main/kotlin/com/crest/CrestTitleNormalizer.kt` — Unicode-aware title cleanup and quality classification.
+- `Crest/src/main/kotlin/com/crest/CrestDataSource.kt` — Data-source abstraction, HTML source (with exact-URL imported-snapshot lookup), and clearly unconfigured API source.
+- `Crest/src/main/kotlin/com/crest/CrestNetwork.kt` — HTTP transport abstraction, headers, redirect protections, HTTPS-only API validation, cancellation propagation.
+- `Crest/src/main/kotlin/com/crest/CrestAccessDiagnostics.kt` — HTTP response classification, redaction, sanitized traffic record.
+- `Crest/src/main/kotlin/com/crest/CrestSettings.kt` / `CrestSettingsFragment.kt` — Settings persistence and dialog.
+- `Crest/src/test/kotlin/com/crest/` — Deterministic JUnit tests using local HTML fixtures.
 
-## What CloudStream files mean
+## Cloudflare access limitation
 
-- **`.cs3`** — The installable CloudStream plugin package built for your module.
-- **`plugins.json`** — Index listing built plugins (generated by `makePluginsJson`).
-- **`repo.json`** — Optional repository manifest you add later if you want CloudStream to subscribe to a hosted `plugins.json`.
+The live site is protected by Cloudflare and currently returns `HTTP 403` with `CF-Mitigated: challenge` before normal HTML is served. Crest preserves accurate challenge detection and never parses a challenge page as normal listing HTML. It does **not** solve CAPTCHAs/Turnstile, use headless challenge WebViews, extract/replay browser cookies or clearance tokens, spoof fingerprints, or rotate proxies.
+
+**Network failure vs parsing failure:** a network/HTTP failure means Crest did not receive usable HTML (connection error, timeout, 403/challenge, 429, 503, etc.). A parsing failure means HTML was fetched successfully but expected page structure was missing (`AccessStatus.PARSING_ERROR`). Crest distinguishes these in diagnostics.
+
+### Site-owner-side options for original HTML access
+
+To make the original HTML source work again, the website owner can:
+
+1. Allow ordinary read-only HTTPS requests to the public catalogue pages (for example by adjusting Cloudflare WAF/bot rules for read-only paths), or
+2. Provide a documented, owner-authorized HTTPS read-only API endpoint and response schema, with credentials limited to that API origin.
+
+Until one of those exists, Crest does not claim the provider works against the live site.
+
+### Manual page import (WebView)
+
+Because Crest's normal HTTP client cannot (and must not try to) bypass Cloudflare, the supported way to use pages you can see in a real browser is:
+
+1. Open **Crest Settings → Website Browser → Open UncutMaza Website**.
+2. In the visible browser, complete Cloudflare verification **manually** and browse the site normally.
+3. When the page you want is displayed, press **Import Current Page**. Crest reads the rendered HTML with `evaluateJavascript` and saves a snapshot only for that exact canonical URL.
+4. Return to CloudStream. Crest's existing `CrestParser` parses the imported HTML for:
+   - the homepage / listing pages (`fetchHomepage`),
+   - the manually searched results page (`search`, when the canonical `?s=...` URL exactly matches the imported page),
+   - detail pages and their video sources/subtitles (`load`, `loadLinks`).
+
+Important behavior and limits:
+
+- **Explicit action only:** HTML is never read automatically; only the Import button triggers extraction.
+- **Exact URL matching:** a snapshot is used only when its canonical URL equals the requested page. An unrelated snapshot is never substituted. When no snapshot matches and the normal HTTP request fails, the diagnostic explains that no imported snapshot matches and how to import the page.
+- **Manual search only:** CloudStream's search box does not drive the WebView. To see search results, manually use the site's search in the browser, then import that `?s=...` results page. CloudStream's `search()` only finds that snapshot when the generated URL matches the imported page; this is not fully automatic CloudStream search.
+- **Refresh:** importing the same URL again overwrites the snapshot with fresh HTML and a new timestamp.
+- **Policy:** only `https://uncutmaza.cc` (with `www.` folded to the apex) is accepted; snapshots expire after 24 hours; at most 8 snapshots are kept (oldest evicted); a single page is limited to 1,500,000 characters; empty HTML and unfinished Cloudflare verification pages are rejected.
+- **No cookie transfer:** WebView cookies/localStorage remain in the normal WebView store for manual browsing, but Crest never reads, exports, logs, or replays them. Direct media requests use ordinary Crest referer headers only.
+- **No logging of page HTML:** snapshot contents are stored locally and never written to diagnostics or logs.
+- Imported snapshots are used only in Original HTML mode; Authorized API mode remains separate and unconfigured.
+
+### Authorized API mode
+
+API mode stays clearly unconfigured until a real endpoint and schema are supplied. No API paths or JSON fields are invented. Credentials are sent only to the configured HTTPS API origin and are stripped on cross-origin redirects.
 
 ## Local prerequisites (Windows)
 
-1. **JDK 17** (the project includes Gradle's `foojay-resolver-convention` to assist toolchain resolution, or install Temurin JDK 17 and set `JAVA_HOME`).
-2. **Android SDK** (via Android Studio or Android Command Line Tools) with **API 35** installed, and `ANDROID_HOME` set (or `local.properties` containing `sdk.dir=C:\\path\\to\\Android\\Sdk`).
+1. **JDK 17** (set `JAVA_HOME`). Gradle 8.12 cannot parse the Java version string from JDK 27 (`27.0.1.1`); use JDK 17.
+2. **Android SDK** with **API 35** installed, and `ANDROID_HOME` set or `local.properties` containing `sdk.dir=...`.
 
 ## Local commands (Windows PowerShell)
 
 ```powershell
-# Check Java version
-java -version
+# Run all unit tests
+.\gradlew.bat test
 
-# List available Gradle tasks
-.\gradlew.bat tasks
-
-# Run parser unit tests
-.\gradlew.bat :Crest:testDebugUnitTest
+# Build debug library outputs
+.\gradlew.bat :Crest:assembleDebug
 
 # Build the Crest .cs3 package
 .\gradlew.bat :Crest:make
@@ -50,6 +104,9 @@ Expected outputs:
 
 ## Limitations & attribution
 
-- Built structurally from the official [recloudstream/TestPlugins](https://github.com/recloudstream/TestPlugins) template and conventions observed in [KSHITIJ8473/raghav](https://github.com/KSHITIJ8473/raghav) (without copying Raghav's provider code or force-push workflow).
-- No HTML selectors, API endpoints, or media extraction URLs are fabricated. Provide a saved HTML/JSON sample from your site to implement real parsing.
+- Built from the official [recloudstream/TestPlugins](https://github.com/recloudstream/TestPlugins) template and conventions observed in [KSHITIJ8473/raghav](https://github.com/KSHITIJ8473/raghav). Phisher98 reference modules were studied for architectural ideas only; no source sections or credentials were copied.
+- No TMDB integration was added because no justified, tested use case exists for the currently confirmed page structure.
+- The site exposes single playable detail pages; no confirmed episode-list markup exists yet, so entries load as movies rather than fabricating seasons/episodes.
+- Imported playback still depends on the media host/extractor accepting ordinary requests from Crest without WebView cookies. If a video host blocks those requests, playback fails at the extractor/player stage; Crest does not bypass host blocks.
+- On-device WebView browsing and media playback were not exercised in this headless build environment; the store, validation, parsing, snapshot matching, and no-cookie/referer behavior are covered by deterministic unit tests.
 - Do not add secrets, tokens, or credentials to this repository.

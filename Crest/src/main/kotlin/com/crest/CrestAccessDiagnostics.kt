@@ -15,6 +15,7 @@ enum class AccessStatus {
     HTTP_SERVICE_UNAVAILABLE,
     HTTP_ERROR,
     EMPTY_RESPONSE,
+    PARSING_ERROR,
     UNEXPECTED_JSON,
     NETWORK_TIMEOUT,
     NETWORK_ERROR,
@@ -129,7 +130,7 @@ object CrestAccessDiagnostics {
                 status = AccessStatus.CHALLENGE_PAGE,
                 httpCode = response.statusCode,
                 message = "Cloudflare challenge page detected (HTTP ${response.statusCode}).",
-                detail = "Crest does not bypass anti-bot challenges. Adjust access rules on your origin or use an authorized API endpoint.",
+                detail = "This is an access failure before the site HTML was returned, not a parsing error. Crest does not bypass anti-bot challenges. Adjust access rules on your origin or use an authorized API endpoint.",
                 url = safeUrl
             )
         }
