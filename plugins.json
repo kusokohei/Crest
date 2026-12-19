@@ -1,21 +1,20 @@
 [
     {
-        "fileHash": "sha256-204ee871d303da9138a8d6a42e7771a11d2d8d76f7e1317840a8f52e75ff0dda",
+        "fileHash": "sha256-a23693a1e961c25ecc4e2751f900d1a7c8126d63e919c9c6e666e807fc2a3b06",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/kusokohei/Crest",
-        "fileSize": 189886,
+        "fileSize": 208226,
         "status": 3,
         "language": "en",
         "authors": [
             "crest"
         ],
         "tvTypes": [
-            "Movie",
-            "TvSeries"
+            "NSFW"
         ],
-        "version": 10,
+        "version": 11,
         "internalName": "Crest",
-        "description": "Crest CloudStream extension",
+        "description": "Crest NSFW CloudStream extension",
         "url": "https://raw.githubusercontent.com/kusokohei/Crest/builds/Crest.cs3",
         "name": "Crest"
     }
