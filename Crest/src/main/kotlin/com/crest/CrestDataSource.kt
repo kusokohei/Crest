@@ -48,13 +48,15 @@ object CrestDataSourceSelector {
         network: CrestNetwork,
         htmlBaseUrl: String,
         credentials: AuthorizedCredentials,
-        importedSnapshotProvider: (String) -> ImportedPageSnapshot? = { url -> CrestImportedPages.find(url) }
+        importedSnapshotProvider: ((String) -> ImportedPageSnapshot?)? = null,
+        homepageLookupProvider: (() -> HomepageSnapshotLookup)? = null
     ): CrestDataSource {
         return when (resolveMode(credentials)) {
             DataSourceMode.ORIGINAL_HTML -> HtmlCrestDataSource(
                 network = network,
                 baseUrl = htmlBaseUrl,
-                importedSnapshotProvider = importedSnapshotProvider
+                importedSnapshotProvider = importedSnapshotProvider,
+                homepageLookupProvider = homepageLookupProvider
             )
             DataSourceMode.AUTHORIZED_API_UNCONFIGURED -> UnconfiguredApiCrestDataSource(
                 apiBaseUrl = credentials.apiBaseUrl.orEmpty()
@@ -102,12 +104,72 @@ class UnconfiguredApiCrestDataSource(
 class HtmlCrestDataSource(
     private val network: CrestNetwork,
     private val baseUrl: String,
-    private val importedSnapshotProvider: (String) -> ImportedPageSnapshot? = { url -> CrestImportedPages.find(url) }
+    private val importedSnapshotProvider: ((String) -> ImportedPageSnapshot?)? = null,
+    private val homepageLookupProvider: (() -> HomepageSnapshotLookup)? = null
 ) : CrestDataSource {
     override val mode: DataSourceMode = DataSourceMode.ORIGINAL_HTML
 
+    private val snapshotFinder: (String) -> ImportedPageSnapshot? =
+        importedSnapshotProvider ?: { url -> CrestImportedPages.find(url) }
+
+    /**
+     * When the caller supplies only the generic snapshot provider (tests/legacy), derive a
+     * homepage lookup from it that still rejects non-root and non-LISTING snapshots. With
+     * the default provider, the store's explicit [CrestImportedPages.lookupHomepage] is
+     * used so expired homepages are reported as expired rather than missing.
+     */
+    private val homepageLookup: () -> HomepageSnapshotLookup =
+        homepageLookupProvider ?: if (importedSnapshotProvider == null) {
+            { CrestImportedPages.lookupHomepage() }
+        } else {
+            { deriveHomepageLookup() }
+        }
+
     override suspend fun fetchHomepage(page: Int): CrestSourceResult<List<ParsedItem>> {
-        val pageUrl = if (page <= 1) "${baseUrl.trimEnd('/')}/" else "${baseUrl.trimEnd('/')}/page/$page"
+        val base = baseUrl.trimEnd('/')
+        if (page <= 1) {
+            return when (val lookup = homepageLookup()) {
+                is HomepageSnapshotLookup.Found -> homepageFromSnapshot(lookup.snapshot)
+                is HomepageSnapshotLookup.Expired -> CrestSourceResult.Failure(
+                    DiagnosticResult(
+                        status = AccessStatus.SNAPSHOT_EXPIRED,
+                        message = "The imported homepage snapshot expired. Open Website Browser, navigate to " +
+                            "${ImportedPagesStore.SITE_HOME_URL}, wait for the video listing to appear, then select Import Current Page.",
+                        detail = "The expired snapshot imported at " +
+                            "${ImportedPagesStore.formatTimestamp(lookup.importedAtMillis)} was not used. " +
+                            "No live HTTP request was made.",
+                        url = CrestAccessDiagnostics.redactSecrets(ImportedPagesStore.SITE_HOME_URL)
+                    )
+                )
+                is HomepageSnapshotLookup.WrongPageType -> {
+                    val type = lookup.pageType?.displayName ?: "non-listing page"
+                    CrestSourceResult.Failure(
+                        DiagnosticResult(
+                            status = AccessStatus.PARSING_ERROR,
+                            message = "The imported snapshot for the homepage URL is a $type, not the homepage listing. " +
+                                CrestHomepage.HOMEPAGE_MISSING_MESSAGE,
+                            detail = "Detail and search page snapshots are never substituted for the homepage listing.",
+                            url = CrestAccessDiagnostics.redactSecrets(ImportedPagesStore.SITE_HOME_URL)
+                        )
+                    )
+                }
+                is HomepageSnapshotLookup.NoCards -> CrestSourceResult.Failure(
+                    DiagnosticResult(
+                        status = AccessStatus.PARSING_ERROR,
+                        message = CrestHomepage.IMPORTED_HOMEPAGE_NO_CARDS_MESSAGE,
+                        detail = "Parsing failed: the imported homepage snapshot contains no recognized video " +
+                            "listing cards (a[data-title]). Open Website Browser, navigate to " +
+                            "${ImportedPagesStore.SITE_HOME_URL}, wait for the video listing to appear, then select Import Current Page.",
+                        url = CrestAccessDiagnostics.redactSecrets(lookup.url)
+                    )
+                )
+                HomepageSnapshotLookup.Missing -> fetchHomepageLive("$base/", homepageMissing = true)
+            }
+        }
+
+        // Page 2+ is only served from an exact snapshot for that page URL or live HTTP;
+        // the root homepage snapshot is never reused for other page numbers.
+        val pageUrl = "$base/page/$page"
         findSnapshot(pageUrl)?.let { snapshot ->
             val items = CrestParser.parseListingHtml(snapshot.html, snapshot.url)
             if (items.isEmpty()) {
@@ -122,16 +184,72 @@ class HtmlCrestDataSource(
             }
             return CrestSourceResult.Success(items, snapshotDiagnostic(snapshot))
         }
+        return fetchHomepageLive(pageUrl, homepageMissing = false)
+    }
+
+    private fun homepageFromSnapshot(snapshot: ImportedPageSnapshot): CrestSourceResult<List<ParsedItem>> {
+        val items = CrestParser.parseListingHtml(snapshot.html, snapshot.url)
+        if (items.isEmpty()) {
+            return CrestSourceResult.Failure(
+                DiagnosticResult(
+                    status = AccessStatus.PARSING_ERROR,
+                    message = CrestHomepage.IMPORTED_HOMEPAGE_NO_CARDS_MESSAGE,
+                    detail = "Parsing failed: the imported homepage snapshot contains no recognized video " +
+                        "listing cards (a[data-title]). Open Website Browser, navigate to " +
+                        "${ImportedPagesStore.SITE_HOME_URL}, wait for the video listing to appear, then select Import Current Page.",
+                    url = CrestAccessDiagnostics.redactSecrets(snapshot.url)
+                )
+            )
+        }
+        return CrestSourceResult.Success(items, snapshotDiagnostic(snapshot))
+    }
+
+    private fun deriveHomepageLookup(): HomepageSnapshotLookup {
+        val root = ImportedPagesStore.SITE_HOME_URL
+        val snapshot = snapshotFinder(root) ?: return HomepageSnapshotLookup.Missing
+        if (ImportedPagesStore.canonicalize(snapshot.url) != root) {
+            return HomepageSnapshotLookup.WrongPageType(snapshot.pageType)
+        }
+        if (snapshot.pageType == ImportedPageType.DETAIL || snapshot.pageType == ImportedPageType.SEARCH) {
+            return HomepageSnapshotLookup.WrongPageType(snapshot.pageType)
+        }
+        val cards = CrestParser.parseListingHtml(snapshot.html, root)
+        if (cards.isEmpty()) {
+            val document = org.jsoup.Jsoup.parse(snapshot.html, root)
+            if (CrestParser.looksLikeChallengePage(document)) return HomepageSnapshotLookup.Missing
+            return HomepageSnapshotLookup.NoCards(root)
+        }
+        return HomepageSnapshotLookup.Found(
+            snapshot.copy(
+                url = root,
+                pageType = ImportedPageType.LISTING,
+                cardCount = cards.size
+            )
+        )
+    }
+
+    private suspend fun fetchHomepageLive(
+        pageUrl: String,
+        homepageMissing: Boolean
+    ): CrestSourceResult<List<ParsedItem>> {
         return when (val result = network.fetchHtml(pageUrl)) {
             is CrestFetchResult.Success -> {
                 val items = CrestParser.parseListing(result.asDocument(baseUrl), baseUrl)
                 if (items.isEmpty()) {
+                    val detail = buildString {
+                        append("Parser failed: the fetched HTML did not contain the expected listing cards ")
+                        append("(a[data-title]). This is a parsing failure, not a Cloudflare challenge.")
+                        if (homepageMissing) {
+                            append(' ')
+                            append(CrestHomepage.HOMEPAGE_MISSING_MESSAGE)
+                        }
+                    }
                     CrestSourceResult.Failure(
                         DiagnosticResult(
                             status = AccessStatus.PARSING_ERROR,
                             httpCode = result.response.statusCode,
-                            message = "No video listing cards (a[data-title]) were found on the homepage.",
-                            detail = "The fetched page did not contain the expected listing structure. Open Crest Settings → Website Browser, complete verification manually, wait for the homepage to load, and press Import Current Page.",
+                            message = CrestHomepage.PARSER_FAILED_MESSAGE,
+                            detail = detail,
                             url = CrestAccessDiagnostics.redactSecrets(pageUrl)
                         )
                     )
@@ -140,9 +258,28 @@ class HtmlCrestDataSource(
                 }
             }
 
-            is CrestFetchResult.Failure -> CrestSourceResult.Failure(
-                withImportHint(result.diagnostic, pageUrl)
-            )
+            is CrestFetchResult.Failure -> {
+                val diagnostic = result.diagnostic
+                if (!homepageMissing) {
+                    CrestSourceResult.Failure(withImportHint(diagnostic, pageUrl))
+                } else {
+                    // Keep the real live HTTP classification (for example CHALLENGE_PAGE for
+                    // HTTP 403 Cloudflare) but lead with the explicit missing-homepage instruction.
+                    val liveOutcome = "Live HTTP request result: ${diagnostic.message}"
+                    val detail = listOfNotNull(
+                        diagnostic.detail,
+                        liveOutcome,
+                        "No imported homepage snapshot is stored for ${ImportedPagesStore.SITE_HOME_URL}."
+                    ).joinToString(" ")
+                    CrestSourceResult.Failure(
+                        diagnostic.copy(
+                            message = CrestHomepage.HOMEPAGE_MISSING_MESSAGE,
+                            detail = detail,
+                            url = diagnostic.url ?: CrestAccessDiagnostics.redactSecrets(pageUrl)
+                        )
+                    )
+                }
+            }
         }
     }
 
@@ -257,7 +394,7 @@ class HtmlCrestDataSource(
      */
     private fun findSnapshot(requestedUrl: String): ImportedPageSnapshot? {
         val canonical = ImportedPagesStore.canonicalize(requestedUrl) ?: return null
-        val snapshot = importedSnapshotProvider(canonical) ?: return null
+        val snapshot = snapshotFinder(canonical) ?: return null
         if (snapshot.url != canonical) return null
         return snapshot
     }
@@ -290,7 +427,8 @@ class HtmlCrestDataSource(
             detail = "Source: user-imported WebView snapshot of $safeUrl imported at $importedAt " +
                 "(${snapshot.html.length} chars).$titlePart$cardsPart No live HTTP request was made and no browser " +
                 "cookies or tokens were used.$note",
-            url = safeUrl
+            url = safeUrl,
+            fromSnapshot = true
         )
     }
 

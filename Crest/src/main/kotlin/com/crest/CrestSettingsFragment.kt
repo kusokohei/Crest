@@ -59,7 +59,9 @@ class CrestSettingsFragment : BottomSheetDialogFragment() {
     private lateinit var browserTypeRow: CrestInfoRow
     private lateinit var browserCardsRow: CrestInfoRow
     private lateinit var browserTimeRow: CrestInfoRow
+    private lateinit var browserHomepageWarning: AppCompatTextView
     private lateinit var openBrowserButton: AppCompatButton
+    private lateinit var openHomepageButton: AppCompatButton
 
     // Provider Connection
     private lateinit var htmlStatusRow: CrestStatusRow
@@ -282,11 +284,22 @@ class CrestSettingsFragment : BottomSheetDialogFragment() {
         card.addView(browserCardsRow)
         card.addView(browserTimeRow)
 
+        browserHomepageWarning = AppCompatTextView(ctx).apply {
+            visibility = View.GONE
+            setTextIsSelectable(true)
+        }
+        CrestUi.styleBanner(browserHomepageWarning, CrestBadgeTone.WARNING)
+        card.addView(browserHomepageWarning, CrestUi.childParams(ctx, topDp = 10))
+
         card.addView(CrestUi.divider(ctx, 8, 12))
         openBrowserButton = CrestUi.button(ctx, "Open Website Browser", CrestButtonStyle.PRIMARY) {
             openWebsiteBrowser()
         }
         card.addView(openBrowserButton, CrestUi.childParams(ctx))
+        openHomepageButton = CrestUi.button(ctx, "Open Homepage in Browser", CrestButtonStyle.SECONDARY) {
+            openWebsiteBrowser(openHomepage = true)
+        }
+        card.addView(openHomepageButton, CrestUi.childParams(ctx, topDp = 8))
         val refreshButton = CrestUi.button(ctx, "Refresh Status", CrestButtonStyle.SECONDARY) {
             refreshSnapshots()
         }
@@ -549,6 +562,13 @@ class CrestSettingsFragment : BottomSheetDialogFragment() {
                     CrestSettingsStatus.remainingExpiryLabel(last.importedAtMillis, now)
             )
         }
+        val homepageWarning = CrestSettingsStatus.detailPageHomepageWarning(last, snapshots)
+        if (homepageWarning != null) {
+            browserHomepageWarning.text = homepageWarning
+            browserHomepageWarning.visibility = View.VISIBLE
+        } else {
+            browserHomepageWarning.visibility = View.GONE
+        }
     }
 
     private fun bindConnection() {
@@ -575,8 +595,14 @@ class CrestSettingsFragment : BottomSheetDialogFragment() {
         val challengeMessage = overview.challengeMessage
             ?: if (apiChallenge) CrestSettingsStatus.CLOUDFLARE_CHALLENGE_MESSAGE else null
         if (challengeMessage != null) {
-            challengeBanner.text = challengeMessage +
-                "\nCrest does not bypass Cloudflare challenges. You can still verify manually in the website browser."
+            challengeBanner.text = buildString {
+                append(challengeMessage)
+                append("\nCrest does not bypass Cloudflare challenges. You can still verify manually in the website browser.")
+                if (!CrestSettingsStatus.homepageListingAvailable(snapshots)) {
+                    append('\n')
+                    append(CrestSettingsStatus.HOMEPAGE_MISSING_INSTRUCTION)
+                }
+            }
             challengeBanner.visibility = View.VISIBLE
         } else {
             challengeBanner.visibility = View.GONE
@@ -658,22 +684,29 @@ class CrestSettingsFragment : BottomSheetDialogFragment() {
         if (view != null) refreshSnapshots()
     }
 
-    private fun openWebsiteBrowser() {
+    private fun openWebsiteBrowser(openHomepage: Boolean = false) {
         val manager = parentFragmentManager
         val existing = manager.findFragmentByTag(CrestWebsiteWebViewDialog.TAG)
             as? CrestWebsiteWebViewDialog
         if (existing != null && existing.dialog?.isShowing == true) {
             // Reuse the open browser instance and preserve its browsing state.
             CrestWebsiteWebViewDialog.attachCallbacks(existing) { onBrowserChanged() }
-            Toast.makeText(
-                requireContext().applicationContext,
-                "Website browser is already open",
-                Toast.LENGTH_SHORT
-            ).show()
+            if (openHomepage) {
+                // Navigate the same WebView to the homepage (back history is preserved).
+                existing.openHomepage()
+            } else {
+                Toast.makeText(
+                    requireContext().applicationContext,
+                    "Website browser is already open",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
             return
         }
         if (manager.isStateSaved) return
-        val dialog = CrestWebsiteWebViewDialog().apply {
+        val dialog = CrestWebsiteWebViewDialog.create(
+            if (openHomepage) ImportedPagesStore.SITE_HOME_URL else null
+        ).apply {
             onSnapshotChanged = { onBrowserChanged() }
             onDialogDismissed = { onBrowserChanged() }
         }

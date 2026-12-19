@@ -28,7 +28,7 @@ data class CrestConnectionOverview(
 )
 
 object CrestSettingsStatus {
-    const val EXTENSION_VERSION = 7
+    const val EXTENSION_VERSION = 8
     const val WEBSITE_NAME = "UncutMaza"
     const val WEBSITE_URL = "https://uncutmaza.cc/"
     const val CLOUDFLARE_CHALLENGE_MESSAGE =
@@ -37,6 +37,9 @@ object CrestSettingsStatus {
         "Manual browsing only. Crest never reads or copies browser cookies. Snapshots are used " +
             "only for the exact imported URL, expire after 24 hours, and at most " +
             "${ImportedPagesStore.MAX_SNAPSHOTS} are kept."
+    const val HOMEPAGE_MISSING_INSTRUCTION = CrestHomepage.HOMEPAGE_MISSING_MESSAGE
+    const val DETAIL_PAGE_HOMEPAGE_WARNING =
+        "Your last imported page is a video detail page. Crest still needs the homepage listing to populate Latest Videos."
     private const val NOT_TESTED = "Not tested yet."
     private const val MAX_ERROR_CHARS = 600
     private const val EXPIRATION_MILLIS = ImportedPagesStore.EXPIRATION_MILLIS
@@ -55,6 +58,7 @@ object CrestSettingsStatus {
         AccessStatus.UNEXPECTED_JSON,
         AccessStatus.NETWORK_TIMEOUT,
         AccessStatus.NETWORK_ERROR -> CrestStatusBadge("Unknown", CrestBadgeTone.WARNING)
+        AccessStatus.SNAPSHOT_EXPIRED -> CrestStatusBadge("Snapshot expired", CrestBadgeTone.WARNING)
     }
 
     fun snapshotBadge(snapshotCount: Int): CrestStatusBadge {
@@ -102,6 +106,32 @@ object CrestSettingsStatus {
         AccessStatus.NETWORK_TIMEOUT -> "The last request timed out."
         AccessStatus.NETWORK_ERROR -> "The last request failed with a network error."
         AccessStatus.INVALID_URL -> "The configured target URL was not a valid HTTPS URL."
+        AccessStatus.SNAPSHOT_EXPIRED ->
+            "The imported homepage snapshot expired and was not used. Re-import the homepage in the website browser."
+    }
+
+    /** True when a valid, unexpired homepage LISTING snapshot is currently stored. */
+    fun homepageListingAvailable(snapshots: List<ImportedPageSummary>): Boolean {
+        return snapshots.any {
+            it.url == ImportedPagesStore.SITE_HOME_URL && it.pageType == ImportedPageType.LISTING
+        }
+    }
+
+    /**
+     * Warning shown in Website Browser when the latest import is a video detail page
+     * and no homepage listing snapshot exists yet.
+     */
+    fun detailPageHomepageWarning(
+        lastImported: ImportedPageSummary?,
+        snapshots: List<ImportedPageSummary>
+    ): String? {
+        return if (lastImported?.pageType == ImportedPageType.DETAIL &&
+            !homepageListingAvailable(snapshots)
+        ) {
+            DETAIL_PAGE_HOMEPAGE_WARNING
+        } else {
+            null
+        }
     }
 
     fun overview(

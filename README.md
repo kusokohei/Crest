@@ -5,7 +5,7 @@ Single-provider CloudStream extension project for **Crest** (`com.crest`), fixed
 - Main site: `https://uncutmaza.cc`
 - Search: `https://uncutmaza.cc/?s={query}`
 
-> **Status:** Crest v4.4 (extension version 7) — parser, source extraction, diagnostics, security, modern bottom-sheet Settings, reusable/performance-tuned WebView browser, and **manual WebView page import** are implemented and covered by local deterministic unit tests. The live website currently responds to ordinary HTTP requests with `HTTP 403` and `CF-Mitigated: challenge`. Crest reports that accurately and **does not** bypass Cloudflare challenges. A visible browser in Settings lets you complete verification manually and explicitly import the current page for Crest to parse.
+> **Status:** Crest v4.5 (extension version 8) — parser, source extraction, diagnostics, security, modern bottom-sheet Settings, reusable/performance-tuned WebView browser, and **manual WebView page import** are implemented and covered by local deterministic unit tests. The live website currently responds to ordinary HTTP requests with `HTTP 403` and `CF-Mitigated: challenge`. Crest reports that accurately and **does not** bypass Cloudflare challenges. A visible browser in Settings lets you complete verification manually and explicitly import the current page for Crest to parse.
 
 ## Features
 
@@ -22,7 +22,7 @@ Single-provider CloudStream extension project for **Crest** (`com.crest`), fixed
 
 - `settings.gradle.kts` — Gradle settings and module inclusion.
 - `build.gradle.kts` — Shared Android/Kotlin/CloudStream configuration (`AGP 8.7.3`, `Kotlin 2.4.0`, `compileSdk 35`, `minSdk 21`, Jackson pinned to `2.13.1`).
-- `Crest/build.gradle.kts` — Plugin metadata (version `7`, description, authors, status, TV types, language).
+- `Crest/build.gradle.kts` — Plugin metadata (version `8`, description, authors, status, TV types, language).
 - `Crest/src/main/kotlin/com/crest/CrestPlugin.kt` — `@CloudstreamPlugin` entry point registering `CrestProvider` and settings.
 - `Crest/src/main/kotlin/com/crest/CrestProvider.kt` — `MainAPI` integration, quality mapping, subtitle emission, extractor integration.
 - `Crest/src/main/kotlin/com/crest/CrestParser.kt` — Plain Jsoup parsing, HTML-string entry points (`parseListingHtml`, `parseDetailHtml`, `parseVideoSourcesHtml`), and URL normalization helpers.

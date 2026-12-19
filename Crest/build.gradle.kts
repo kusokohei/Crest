@@ -1,5 +1,5 @@
 // Use an integer for CloudStream plugin version numbers.
-version = 7
+version = 8
 
 dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")

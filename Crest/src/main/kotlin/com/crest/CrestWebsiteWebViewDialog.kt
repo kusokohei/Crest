@@ -359,6 +359,8 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
     private var importRunId = 0
     private var lastProgress = 0
     private var loadingDetail: String? = null
+    /** Set when Settings asks an already-created dialog to open the homepage after init. */
+    private var requestedInitialUrlOverride: String? = null
 
     private lateinit var titleText: TextView
     private lateinit var urlText: TextView
@@ -480,7 +482,10 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
         // constructing the WebView, then initialize lazily on the main thread.
         container.postDelayed({
             if (dialog.isShowing && webView == null && attachedActivity != null) {
-                initializeWebView(restoredUrl)
+                val requestedUrl = (requestedInitialUrlOverride
+                    ?: arguments?.getString(ARG_INITIAL_URL))
+                    ?.takeIf { CrestImportedPages.isAllowedUrl(it) }
+                initializeWebView(restoredUrl, requestedUrl)
             }
         }, INITIAL_RENDER_DELAY_MS)
         return dialog
@@ -539,13 +544,35 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
         return false
     }
 
-    private fun chooseInitialUrl(restoredUrl: String?): String = when {
+    private fun chooseInitialUrl(restoredUrl: String?, requestedUrl: String? = null): String = when {
+        CrestImportedPages.isAllowedUrl(requestedUrl) -> requestedUrl!!
         CrestImportedPages.isAllowedUrl(restoredUrl) -> restoredUrl!!
         CrestImportedPages.isAllowedUrl(lastVisitedUrl) -> lastVisitedUrl!!
         else -> ImportedPagesStore.SITE_HOME_URL
     }
 
-    private fun initializeWebView(restoredUrl: String?) {
+    /**
+     * Navigates the currently open browser to the homepage using the same reused WebView
+     * (so back history remains available). If the WebView is not initialized yet, the
+     * request is remembered and applied when it is lazily created. If the homepage is
+     * already shown, nothing is reloaded.
+     */
+    fun openHomepage() {
+        val target = ImportedPagesStore.SITE_HOME_URL
+        val web = webView
+        if (web == null) {
+            requestedInitialUrlOverride = target
+            return
+        }
+        val currentUrl = web.url
+        if (ImportedPagesStore.canonicalize(currentUrl) == ImportedPagesStore.canonicalize(target)) {
+            if (!navigationInProgress) bindExistingPage(web, currentUrl)
+            return
+        }
+        beginLoading(web, target)
+    }
+
+    private fun initializeWebView(restoredUrl: String?, requestedUrl: String? = null) {
         val activity = attachedActivity ?: return
         if (webView != null || activity.isFinishing || activity.isDestroyed) return
         val acquired = CrestWebsiteWebViewManager.obtain(activity)
@@ -569,21 +596,30 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
             )
         )
         attachClients(web)
+        val explicitRequestedUrl = requestedUrl?.takeIf { CrestImportedPages.isAllowedUrl(it) }
 
         if (acquired.created) {
-            beginLoading(web, chooseInitialUrl(restoredUrl))
+            beginLoading(web, chooseInitialUrl(restoredUrl, explicitRequestedUrl))
             logTiming("webview initialized")
         } else {
             CrestWebsiteWebViewManager.restoreScroll(activity, web)
             val currentUrl = web.url
+            val requestedDifferentPage = explicitRequestedUrl != null &&
+                ImportedPagesStore.canonicalize(currentUrl) !=
+                ImportedPagesStore.canonicalize(explicitRequestedUrl)
             val needsLoad = CrestWebViewReuse.shouldLoadUrl(
                 reusedInstance = true,
                 currentUrl = currentUrl,
                 isAllowedUrl = CrestImportedPages::isAllowedUrl
             )
-            if (needsLoad) {
+            if (requestedDifferentPage) {
+                // Reuse the same WebView instance (preserving history) and navigate to
+                // the explicitly requested homepage.
+                beginLoading(web, explicitRequestedUrl)
+                logTiming("webview reused for requested homepage")
+            } else if (needsLoad) {
                 // Reused instance has no allowed page (e.g. after a failed load): load once.
-                beginLoading(web, chooseInitialUrl(restoredUrl))
+                beginLoading(web, chooseInitialUrl(restoredUrl, explicitRequestedUrl))
                 logTiming("webview reused without page")
             } else {
                 bindExistingPage(web, currentUrl)
@@ -1030,8 +1066,18 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
 
     companion object {
         const val TAG = "CrestWebsiteWebViewDialog"
+        const val ARG_INITIAL_URL = "crest_initial_url"
         private const val STATE_CURRENT_URL = "crest_website_current_url"
         private const val INITIAL_RENDER_DELAY_MS = 32L
+
+        /** Creates a browser dialog that opens [initialUrl] (when allowed) on show. */
+        fun create(initialUrl: String? = null): CrestWebsiteWebViewDialog {
+            return CrestWebsiteWebViewDialog().apply {
+                if (initialUrl != null) {
+                    arguments = Bundle().apply { putString(ARG_INITIAL_URL, initialUrl) }
+                }
+            }
+        }
 
         /** Last allowed page visited in this process, reused when reopening in a new Activity. */
         @Volatile

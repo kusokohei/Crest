@@ -53,6 +53,20 @@ sealed class ImportSaveResult {
 }
 
 /**
+ * Result of looking up the canonical homepage snapshot. Distinguishes a missing
+ * homepage from an expired snapshot, a page of the wrong type, and a homepage capture
+ * that contains no recognized listing cards, so callers never substitute an unrelated
+ * detail/search snapshot or silently accept an empty homepage.
+ */
+sealed class HomepageSnapshotLookup {
+    data class Found(val snapshot: ImportedPageSnapshot) : HomepageSnapshotLookup()
+    object Missing : HomepageSnapshotLookup()
+    data class Expired(val importedAtMillis: Long) : HomepageSnapshotLookup()
+    data class WrongPageType(val pageType: ImportedPageType?) : HomepageSnapshotLookup()
+    data class NoCards(val url: String) : HomepageSnapshotLookup()
+}
+
+/**
  * Tiny key/value persistence abstraction for imported snapshots so the store,
  * limits, and expiration rules are unit-testable without Android file storage.
  */
@@ -220,6 +234,58 @@ class ImportedPagesStore(
         )
     }
 
+    /**
+     * Explicit homepage lookup for the canonical root URL only:
+     * `https://uncutmaza.cc/`. Detail and search snapshots are never returned or
+     * substituted, even if a snapshot somehow occupies the root key. Expired,
+     * corrupt, or wrong-type entries are reported distinctly instead of as a valid
+     * homepage.
+     */
+    fun findHomepage(): HomepageSnapshotLookup {
+        val root = SITE_HOME_URL
+        val key = keyFor(root)
+        val raw = storage.read(key) ?: return HomepageSnapshotLookup.Missing
+        val snapshot = deserialize(raw)
+        if (snapshot == null || snapshot.url != root) {
+            storage.delete(key)
+            return HomepageSnapshotLookup.Missing
+        }
+        if (isExpired(snapshot, clock())) {
+            storage.delete(key)
+            return HomepageSnapshotLookup.Expired(snapshot.importedAtMillis)
+        }
+        if (snapshot.pageType == ImportedPageType.DETAIL ||
+            snapshot.pageType == ImportedPageType.SEARCH
+        ) {
+            // A detail/search page must never be used as the homepage listing.
+            return HomepageSnapshotLookup.WrongPageType(snapshot.pageType)
+        }
+        val validation = validateContent(root, snapshot.html)
+        if (validation is ContentValidation.Valid) {
+            if (validation.pageType != ImportedPageType.LISTING) {
+                return HomepageSnapshotLookup.WrongPageType(validation.pageType)
+            }
+            return HomepageSnapshotLookup.Found(
+                snapshot.copy(
+                    pageType = validation.pageType,
+                    title = validation.title,
+                    cardCount = validation.cardCount
+                )
+            )
+        }
+        val cards = CrestParser.parseListingHtml(snapshot.html, root)
+        if (cards.isEmpty()) {
+            val document = Jsoup.parse(snapshot.html, root)
+            if (CrestParser.looksLikeChallengePage(document)) {
+                storage.delete(key)
+                return HomepageSnapshotLookup.Missing
+            }
+            return HomepageSnapshotLookup.NoCards(root)
+        }
+        storage.delete(key)
+        return HomepageSnapshotLookup.Missing
+    }
+
     fun list(): List<ImportedPageSummary> {
         return loadValidEntries(clock())
             .map { (_, snapshot) ->
@@ -350,6 +416,37 @@ class ImportedPagesStore(
             )
         }
 
+        // The canonical root is the homepage and must contain recognized listing cards.
+        // It is always classified as LISTING and never as a detail page.
+        if (canonicalUrl == SITE_HOME_URL) {
+            if (parsedCards.isNotEmpty()) {
+                return ContentValidation.Valid(
+                    pageType = ImportedPageType.LISTING,
+                    title = documentTitle.ifEmpty { "Homepage" },
+                    cardCount = parsedCards.size
+                )
+            }
+            if (cardElements.isNotEmpty()) {
+                return ContentValidation.Invalid(
+                    "Import rejected: video listing cards (a[data-title]) were found but none could be " +
+                        "parsed (missing title or link). Wait for the homepage to finish rendering and try again."
+                )
+            }
+            return ContentValidation.Invalid(
+                "Import rejected: the homepage has no video listing cards (a[data-title]) or detail title " +
+                    "(h1.entry-title). Wait for the video listing to appear, then try again."
+            )
+        }
+
+        // A detail page stays classified as DETAIL even when it also contains related
+        // video cards, so it can never masquerade as a homepage/listing snapshot.
+        if (detailTitle != null) {
+            return ContentValidation.Valid(
+                pageType = ImportedPageType.DETAIL,
+                title = documentTitle.ifEmpty { detailTitle },
+                cardCount = 0
+            )
+        }
         if (parsedCards.isNotEmpty()) {
             return ContentValidation.Valid(
                 pageType = ImportedPageType.LISTING,
@@ -361,13 +458,6 @@ class ImportedPagesStore(
             return ContentValidation.Invalid(
                 "Import rejected: video listing cards (a[data-title]) were found but none could be " +
                     "parsed (missing title or link). Wait for the page to finish rendering and try again."
-            )
-        }
-        if (detailTitle != null) {
-            return ContentValidation.Valid(
-                pageType = ImportedPageType.DETAIL,
-                title = documentTitle.ifEmpty { detailTitle },
-                cardCount = 0
             )
         }
         return ContentValidation.Invalid(
@@ -599,6 +689,9 @@ object CrestImportedPages {
     }
 
     fun find(url: String?): ImportedPageSnapshot? = store?.find(url)
+
+    fun lookupHomepage(): HomepageSnapshotLookup =
+        store?.findHomepage() ?: HomepageSnapshotLookup.Missing
 
     fun list(): List<ImportedPageSummary> = store?.list().orEmpty()
 

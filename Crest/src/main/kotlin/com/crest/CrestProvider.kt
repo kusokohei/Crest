@@ -30,7 +30,7 @@ class CrestProvider(
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
     override val mainPage = mainPageOf(
-        "$mainUrl/" to "Latest Videos"
+        CrestHomepage.homepageUrl(mainUrl) to CrestHomepage.PAGE_NAME
     )
 
     private val dataSource: CrestDataSource
@@ -42,20 +42,60 @@ class CrestProvider(
         )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        // CloudStream passes the MainPageRequest.data declared in mainPage. Only the
+        // canonical root homepage (with or without a trailing slash) may populate Latest
+        // Videos; a detail or search URL in request.data is rejected explicitly.
+        val requestedUrl = request.data.trim()
+        if (page < 1 || !CrestHomepage.isHomepageRequestUrl(requestedUrl, mainUrl)) {
+            val safeUrl = CrestAccessDiagnostics.redactSecrets(requestedUrl)
+            val diagnostic = DiagnosticResult(
+                status = AccessStatus.INVALID_URL,
+                message = "Homepage request rejected: \"$safeUrl\" is not the UncutMaza homepage URL " +
+                    "(${CrestHomepage.HOMEPAGE_URL}).",
+                detail = "Crest only maps the homepage listing to Latest Videos. Detail or search URLs " +
+                    "cannot be used as a homepage request.",
+                url = safeUrl
+            )
+            CrestSettings.setLastStatus(diagnostic)
+            throw ErrorLoadingException(diagnostic.message)
+        }
+
         return when (val result = dataSource.fetchHomepage(page)) {
             is CrestSourceResult.Success -> {
-                CrestSettings.setLastStatus(result.diagnostic)
                 if (result.data.isEmpty()) {
                     // Never present a successful but empty homepage; surface a diagnostic instead.
-                    throw ErrorLoadingException(
-                        "No video listing cards were found on the homepage. Open Crest Settings → " +
-                            "Website Browser, wait for the homepage to load, and press Import Current Page."
+                    val diagnostic = DiagnosticResult(
+                        status = AccessStatus.PARSING_ERROR,
+                        message = CrestHomepage.IMPORTED_HOMEPAGE_NO_CARDS_MESSAGE,
+                        detail = CrestHomepage.HOMEPAGE_MISSING_MESSAGE,
+                        url = result.diagnostic.url,
+                        fromSnapshot = result.diagnostic.fromSnapshot
                     )
+                    CrestSettings.setLastStatus(diagnostic)
+                    throw ErrorLoadingException(diagnostic.message)
                 }
-                newHomePageResponse(
-                    name = request.name,
-                    list = result.data.map { it.toSearchResponse() },
-                    hasNext = result.data.isNotEmpty()
+                val cards = CrestHomepage.mapHomepageItems(result.data, mainUrl)
+                if (cards.isEmpty()) {
+                    // The listing had parsed cards, but none could be mapped to valid
+                    // CloudStream items. Report this distinctly instead of an empty response.
+                    val diagnostic = DiagnosticResult(
+                        status = AccessStatus.PARSING_ERROR,
+                        message = CrestHomepage.MAPPING_EMPTY_MESSAGE,
+                        detail = "The homepage listing contained ${result.data.size} parsed card(s), but " +
+                            "none had a valid non-empty title and detail URL for CloudStream.",
+                        url = result.diagnostic.url,
+                        fromSnapshot = result.diagnostic.fromSnapshot
+                    )
+                    CrestSettings.setLastStatus(diagnostic)
+                    throw ErrorLoadingException(diagnostic.message)
+                }
+                CrestSettings.setLastStatus(result.diagnostic)
+                return newHomePageResponse(
+                    name = request.name.ifBlank { CrestHomepage.PAGE_NAME },
+                    list = cards.map { it.toSearchResponse() },
+                    // Crest has no verified pagination for the imported homepage snapshot,
+                    // so it never advertises a next page it cannot actually serve.
+                    hasNext = false
                 )
             }
 
@@ -177,6 +217,17 @@ class CrestProvider(
         }
     }
 
+    private fun CrestHomepageCard.toSearchResponse(): SearchResponse {
+        return newMovieSearchResponse(
+            name = name,
+            url = url,
+            type = TvType.Movie
+        ) {
+            posterUrl = this@toSearchResponse.posterUrl
+            quality = this@toSearchResponse.quality?.let { toSearchQuality(it) }
+        }
+    }
+
     private fun toSearchQuality(quality: VideoQuality): SearchQuality {
         return when (quality) {
             VideoQuality.Q2160 -> SearchQuality.FourK
@@ -199,6 +250,6 @@ class CrestProvider(
     }
 
     companion object {
-        const val DEFAULT_MAIN_URL = "https://uncutmaza.cc"
+        const val DEFAULT_MAIN_URL = CrestHomepage.DEFAULT_MAIN_URL
     }
 }

@@ -19,7 +19,8 @@ enum class AccessStatus {
     UNEXPECTED_JSON,
     NETWORK_TIMEOUT,
     NETWORK_ERROR,
-    INVALID_URL
+    INVALID_URL,
+    SNAPSHOT_EXPIRED
 }
 
 /**
@@ -92,7 +93,9 @@ data class DiagnosticResult(
     val message: String,
     val detail: String? = null,
     val url: String? = null,
-    val traffic: TrafficDiagnostic? = null
+    val traffic: TrafficDiagnostic? = null,
+    /** True when the result came from a user-imported snapshot rather than live HTTP. */
+    val fromSnapshot: Boolean = false
 ) {
     val isOk: Boolean get() = status == AccessStatus.OK_HTML
 }
