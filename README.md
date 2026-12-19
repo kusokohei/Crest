@@ -5,7 +5,7 @@ Single-provider CloudStream extension project for **Crest** (`com.crest`), fixed
 - Main site: `https://uncutmaza.cc`
 - Search: `https://uncutmaza.cc/?s={query}`
 
-> **Status:** Crest v4.6 (extension version 9) — parser, source extraction, diagnostics, security, modern bottom-sheet Settings, reusable/performance-tuned WebView browser, and **manual WebView page import** are implemented and covered by local deterministic unit tests. The live website currently responds to ordinary HTTP requests with `HTTP 403` and `CF-Mitigated: challenge`. Crest reports that accurately and **does not** bypass Cloudflare challenges. A visible browser in Settings lets you complete verification manually and explicitly import the current page for Crest to parse.
+> **Status:** Crest v4.6 (extension version 10) — parser, source extraction, diagnostics, security, modern bottom-sheet Settings, reusable/performance-tuned WebView browser, and **manual WebView page import** are implemented and covered by local deterministic unit tests. The live website currently responds to ordinary HTTP requests with `HTTP 403` and `CF-Mitigated: challenge`. Crest reports that accurately and **does not** bypass Cloudflare challenges. A visible browser in Settings lets you complete verification manually and explicitly import the current page for Crest to parse.
 
 ## Features
 

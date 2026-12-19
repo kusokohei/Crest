@@ -96,7 +96,7 @@ class CrestSettingsStatusTest {
             CrestStatusBadge("Browser unavailable", CrestBadgeTone.ERROR),
             CrestSettingsStatus.browserBadge(false)
         )
-        assertEquals(9, CrestSettingsStatus.EXTENSION_VERSION)
+        assertEquals(10, CrestSettingsStatus.EXTENSION_VERSION)
         assertEquals("UncutMaza", CrestSettingsStatus.WEBSITE_NAME)
         assertEquals("https://uncutmaza.cc/", CrestSettingsStatus.WEBSITE_URL)
         assertTrue(CrestSettingsStatus.BROWSER_NOTE.contains("24 hours"))
