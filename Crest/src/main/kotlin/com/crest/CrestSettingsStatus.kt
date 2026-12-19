@@ -28,7 +28,7 @@ data class CrestConnectionOverview(
 )
 
 object CrestSettingsStatus {
-    const val EXTENSION_VERSION = 8
+    const val EXTENSION_VERSION = 9
     const val WEBSITE_NAME = "UncutMaza"
     const val WEBSITE_URL = "https://uncutmaza.cc/"
     const val CLOUDFLARE_CHALLENGE_MESSAGE =

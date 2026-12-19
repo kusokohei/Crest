@@ -40,6 +40,7 @@ object CrestSettings {
     private const val KEY_LAST_STATUS = "last_status"
     private const val KEY_LAST_TRAFFIC = "last_traffic"
     private const val KEY_LAST_CLASSIFICATION = "last_classification"
+    private const val KEY_AUTO_IMPORT_HOMEPAGE = "auto_import_homepage"
 
     @Volatile
     private var store: CrestKeyValueStore? = null
@@ -98,6 +99,18 @@ object CrestSettings {
         s.putString(KEY_API_BASE_URL, "")
         s.putString(KEY_API_KEY, "")
         s.putString(KEY_BEARER_TOKEN, "")
+    }
+
+    /**
+     * Automatic homepage import is enabled by default. The stored value is only ever
+     * "true" or "false"; missing/unknown values keep the default enabled behavior.
+     */
+    fun isAutoImportHomepageEnabled(): Boolean {
+        return store?.getString(KEY_AUTO_IMPORT_HOMEPAGE)?.trim()?.lowercase() != "false"
+    }
+
+    fun setAutoImportHomepageEnabled(enabled: Boolean) {
+        store?.putString(KEY_AUTO_IMPORT_HOMEPAGE, if (enabled) "true" else "false")
     }
 
     fun getLastStatus(): String {

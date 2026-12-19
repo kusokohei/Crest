@@ -31,7 +31,8 @@ data class ImportedPageSnapshot(
     val importedAtMillis: Long,
     val pageType: ImportedPageType?,
     val title: String = "",
-    val cardCount: Int = 0
+    val cardCount: Int = 0,
+    val contentHash: String = ""
 )
 
 /**
@@ -48,7 +49,10 @@ data class ImportedPageSummary(
 )
 
 sealed class ImportSaveResult {
-    data class Success(val snapshot: ImportedPageSnapshot) : ImportSaveResult()
+    data class Success(
+        val snapshot: ImportedPageSnapshot,
+        val changed: Boolean = true
+    ) : ImportSaveResult()
     data class Rejected(val message: String) : ImportSaveResult()
 }
 
@@ -192,17 +196,37 @@ class ImportedPagesStore(
         return when (val validation = validateContent(canonical, html)) {
             is ContentValidation.Invalid -> ImportSaveResult.Rejected(validation.message)
             is ContentValidation.Valid -> {
+                val hash = contentHash(html)
+                val key = keyFor(canonical)
+                val now = clock()
+                val existing = deserialize(storage.read(key))
+                if (existing != null &&
+                    existing.url == canonical &&
+                    !isExpired(existing, now) &&
+                    existing.contentHash.ifBlank { contentHash(existing.html) } == hash
+                ) {
+                    // Identical content must not replace the stored snapshot or extend its
+                    // expiry; callers can use changed=false to skip repeated UI refreshes.
+                    val unchanged = existing.copy(
+                        pageType = validation.pageType,
+                        title = validation.title,
+                        cardCount = validation.cardCount,
+                        contentHash = hash
+                    )
+                    return ImportSaveResult.Success(unchanged, changed = false)
+                }
                 val snapshot = ImportedPageSnapshot(
                     url = canonical,
                     html = html,
-                    importedAtMillis = clock(),
+                    importedAtMillis = now,
                     pageType = validation.pageType,
                     title = validation.title,
-                    cardCount = validation.cardCount
+                    cardCount = validation.cardCount,
+                    contentHash = hash
                 )
-                storage.write(keyFor(canonical), serialize(snapshot))
-                prune(clock())
-                ImportSaveResult.Success(snapshot)
+                storage.write(key, serialize(snapshot))
+                prune(now)
+                ImportSaveResult.Success(snapshot, changed = true)
             }
         }
     }
@@ -230,7 +254,8 @@ class ImportedPagesStore(
         return snapshot.copy(
             pageType = validation.pageType,
             title = validation.title,
-            cardCount = validation.cardCount
+            cardCount = validation.cardCount,
+            contentHash = snapshot.contentHash.ifBlank { contentHash(snapshot.html) }
         )
     }
 
@@ -269,7 +294,8 @@ class ImportedPagesStore(
                 snapshot.copy(
                     pageType = validation.pageType,
                     title = validation.title,
-                    cardCount = validation.cardCount
+                    cardCount = validation.cardCount,
+                    contentHash = snapshot.contentHash.ifBlank { contentHash(snapshot.html) }
                 )
             )
         }
@@ -340,7 +366,8 @@ class ImportedPagesStore(
                 key to snapshot.copy(
                     pageType = validation.pageType,
                     title = validation.title,
-                    cardCount = validation.cardCount
+                    cardCount = validation.cardCount,
+                    contentHash = snapshot.contentHash.ifBlank { contentHash(snapshot.html) }
                 )
             )
         }
@@ -417,8 +444,15 @@ class ImportedPagesStore(
         }
 
         // The canonical root is the homepage and must contain recognized listing cards.
-        // It is always classified as LISTING and never as a detail page.
+        // A detail title (even with related recommendation cards) is rejected rather than
+        // being accepted as the homepage listing.
         if (canonicalUrl == SITE_HOME_URL) {
+            if (detailTitle != null) {
+                return ContentValidation.Invalid(
+                    "Import rejected: this page has a video detail heading (h1.entry-title), " +
+                        "not the homepage listing. Wait for the homepage video listing to appear, then try again."
+                )
+            }
             if (parsedCards.isNotEmpty()) {
                 return ContentValidation.Valid(
                     pageType = ImportedPageType.LISTING,
@@ -474,12 +508,13 @@ class ImportedPagesStore(
         val titleBytes = snapshot.title.toByteArray(Charsets.UTF_8)
         val encodedTitle = Base64.getEncoder().encodeToString(titleBytes)
         return buildString {
-            append(FORMAT_HEADER).append('\n')
+            append(FORMAT_HEADER_V3).append('\n')
             append(snapshot.url).append('\n')
             append(snapshot.importedAtMillis).append('\n')
             append(snapshot.pageType?.name.orEmpty()).append('\n')
             append(snapshot.cardCount).append('\n')
             append(encodedTitle).append('\n')
+            append(snapshot.contentHash.ifBlank { contentHash(snapshot.html) }).append('\n')
             append(snapshot.html)
         }
     }
@@ -498,29 +533,73 @@ class ImportedPagesStore(
 
     private fun deserialize(raw: String?): ImportedPageSnapshot? {
         if (raw == null) return null
-        return if (raw.startsWith("$FORMAT_HEADER\n")) {
-            val (lines, html) = splitHeader(raw, 6) ?: return null
-            val url = lines[1]
-            val importedAt = lines[2].toLongOrNull() ?: return null
-            val pageType = parsePageType(lines[3])
-            val cardCount = lines[4].toIntOrNull()?.coerceAtLeast(0) ?: return null
-            val title = try {
-                String(Base64.getDecoder().decode(lines[5]), Charsets.UTF_8)
-            } catch (_: Exception) {
-                return null
+        return when {
+            raw.startsWith("$FORMAT_HEADER_V3\n") -> {
+                val (lines, html) = splitHeader(raw, 7) ?: return null
+                val url = lines[1]
+                val importedAt = lines[2].toLongOrNull() ?: return null
+                val pageType = parsePageType(lines[3])
+                val cardCount = lines[4].toIntOrNull()?.coerceAtLeast(0) ?: return null
+                val title = try {
+                    String(Base64.getDecoder().decode(lines[5]), Charsets.UTF_8)
+                } catch (_: Exception) {
+                    return null
+                }
+                val storedHash = lines[6].takeIf { it.matches(Regex("[0-9a-f]{64}")) }.orEmpty()
+                if (url.isBlank() || html.isBlank()) return null
+                if (canonicalize(url) != url) return null
+                ImportedPageSnapshot(
+                    url,
+                    html,
+                    importedAt,
+                    pageType,
+                    title,
+                    cardCount,
+                    storedHash.ifBlank { contentHash(html) }
+                )
             }
-            if (url.isBlank() || html.isBlank()) return null
-            if (canonicalize(url) != url) return null
-            ImportedPageSnapshot(url, html, importedAt, pageType, title, cardCount)
-        } else {
-            // Legacy v4.1 format: url, timestamp, pageType, html. Re-validated by callers,
-            // so old invalid entries (such as the 39-char empty document) are discarded.
-            val (lines, html) = splitHeader(raw, 3) ?: return null
-            val url = lines[0]
-            val importedAt = lines[1].toLongOrNull() ?: return null
-            if (url.isBlank() || html.isBlank()) return null
-            if (canonicalize(url) != url) return null
-            ImportedPageSnapshot(url, html, importedAt, parsePageType(lines[2]), "", 0)
+            raw.startsWith("$FORMAT_HEADER\n") -> {
+                // v4.5 format has no stored hash; derive it from the HTML for deduplication.
+                val (lines, html) = splitHeader(raw, 6) ?: return null
+                val url = lines[1]
+                val importedAt = lines[2].toLongOrNull() ?: return null
+                val pageType = parsePageType(lines[3])
+                val cardCount = lines[4].toIntOrNull()?.coerceAtLeast(0) ?: return null
+                val title = try {
+                    String(Base64.getDecoder().decode(lines[5]), Charsets.UTF_8)
+                } catch (_: Exception) {
+                    return null
+                }
+                if (url.isBlank() || html.isBlank()) return null
+                if (canonicalize(url) != url) return null
+                ImportedPageSnapshot(
+                    url,
+                    html,
+                    importedAt,
+                    pageType,
+                    title,
+                    cardCount,
+                    contentHash(html)
+                )
+            }
+            else -> {
+                // Legacy v4.1 format: url, timestamp, pageType, html. Re-validated by callers,
+                // so old invalid entries (such as the 39-char empty document) are discarded.
+                val (lines, html) = splitHeader(raw, 3) ?: return null
+                val url = lines[0]
+                val importedAt = lines[1].toLongOrNull() ?: return null
+                if (url.isBlank() || html.isBlank()) return null
+                if (canonicalize(url) != url) return null
+                ImportedPageSnapshot(
+                    url,
+                    html,
+                    importedAt,
+                    parsePageType(lines[2]),
+                    "",
+                    0,
+                    contentHash(html)
+                )
+            }
         }
     }
 
@@ -531,6 +610,7 @@ class ImportedPagesStore(
         const val MAX_HTML_CHARS = 1_500_000
         const val EXPIRATION_MILLIS = 24L * 60L * 60L * 1000L
         private const val FORMAT_HEADER = "CREST2"
+        private const val FORMAT_HEADER_V3 = "CREST3"
 
         private val ALLOWED_HOSTS = setOf(CANONICAL_HOST, "www.$CANONICAL_HOST")
         private const val EMPTY_HTML_MESSAGE =
@@ -595,6 +675,13 @@ class ImportedPagesStore(
         }
 
         fun isAllowedUrl(rawUrl: String?): Boolean = canonicalize(rawUrl) != null
+
+        /** Stable SHA-256 hex digest of captured HTML used only for local deduplication. */
+        fun contentHash(html: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(html.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
 
         /** True when the canonical URL has a non-empty `s` search query parameter. */
         fun isSearchUrl(rawUrl: String?): Boolean {

@@ -46,7 +46,8 @@ data class WebViewPageProbe(
     val cardCount: Int,
     val hasDetailTitle: Boolean,
     val videoCount: Int,
-    val bodyTextSample: String
+    val bodyTextSample: String,
+    val challengeDetected: Boolean = false
 ) {
     val isComplete: Boolean get() = readyState.equals("complete", ignoreCase = true)
 
@@ -66,7 +67,8 @@ data class WebViewReadiness(
     val cardCount: Int,
     val hasDetailTitle: Boolean,
     val videoCount: Int,
-    val bodyTextSample: String
+    val bodyTextSample: String,
+    val challengeDetected: Boolean = false
 ) {
     val isComplete: Boolean get() = readyState.equals("complete", ignoreCase = true)
     val isInteractive: Boolean get() = readyState.equals("interactive", ignoreCase = true)
@@ -142,7 +144,8 @@ object CrestJavascriptResult {
                 cardCount = number("cardCount"),
                 hasDetailTitle = flag("hasDetailTitle"),
                 videoCount = number("videoCount"),
-                bodyTextSample = text("bodyTextSample").take(400)
+                bodyTextSample = text("bodyTextSample").take(400),
+                challengeDetected = flag("challengeDetected")
             )
         } catch (_: Exception) {
             null
@@ -187,7 +190,8 @@ object CrestJavascriptResult {
                 cardCount = number("cardCount"),
                 hasDetailTitle = flag("hasDetailTitle"),
                 videoCount = number("videoCount"),
-                bodyTextSample = text("bodyTextSample").take(400)
+                bodyTextSample = text("bodyTextSample").take(400),
+                challengeDetected = flag("challengeDetected")
             )
         } catch (_: Exception) {
             null
@@ -218,16 +222,24 @@ object CrestImportReadiness {
         "(function(){try{" +
             "var d=document;var r=d.documentElement;" +
             "var t=d.body?(d.body.innerText||d.body.textContent||''):'';" +
+            "var title=String(d.title||'');" +
+            "var body=t.replace(/\\s+/g,' ');" +
+            "var lt=title.toLowerCase();var lb=body.toLowerCase();" +
+            "var challenge=lt.indexOf('just a moment')>=0||lt.indexOf('attention required')>=0||" +
+            "lb.indexOf('enable javascript and coo'+'kies to continue')>=0||" +
+            "lb.indexOf('checking your browser before accessing')>=0||" +
+            "!!d.querySelector('#challenge-form,#cf-challenge-running,#challenge-error-text,.cf-browser-verification');" +
             "return {" +
             "url:String(location.href||'')," +
-            "title:String(d.title||'')," +
+            "title:title," +
             "readyState:String(d.readyState||'')," +
             "html:r?String(r.outerHTML||''):''," +
             "bodyTextLength:t.length," +
             "cardCount:d.querySelectorAll('a[data-title]').length," +
             "hasDetailTitle:!!d.querySelector('h1.entry-title')," +
             "videoCount:d.querySelectorAll('video').length," +
-            "bodyTextSample:t.replace(/\\s+/g,' ').slice(0,400)" +
+            "challengeDetected:challenge," +
+            "bodyTextSample:body.slice(0,400)" +
             "};}catch(e){return null;}})()"
 
     /**
@@ -239,15 +251,23 @@ object CrestImportReadiness {
         "(function(){try{" +
             "var d=document;" +
             "var t=d.body?(d.body.innerText||d.body.textContent||''):'';" +
+            "var title=String(d.title||'');" +
+            "var body=t.replace(/\\s+/g,' ');" +
+            "var lt=title.toLowerCase();var lb=body.toLowerCase();" +
+            "var challenge=lt.indexOf('just a moment')>=0||lt.indexOf('attention required')>=0||" +
+            "lb.indexOf('enable javascript and coo'+'kies to continue')>=0||" +
+            "lb.indexOf('checking your browser before accessing')>=0||" +
+            "!!d.querySelector('#challenge-form,#cf-challenge-running,#challenge-error-text,.cf-browser-verification');" +
             "return {" +
             "url:String(location.href||'')," +
-            "title:String(d.title||'')," +
+            "title:title," +
             "readyState:String(d.readyState||'')," +
             "bodyTextLength:t.length," +
             "cardCount:d.querySelectorAll('a[data-title]').length," +
             "hasDetailTitle:!!d.querySelector('h1.entry-title')," +
             "videoCount:d.querySelectorAll('video').length," +
-            "bodyTextSample:t.replace(/\\s+/g,' ').slice(0,400)" +
+            "challengeDetected:challenge," +
+            "bodyTextSample:body.slice(0,400)" +
             "};}catch(e){return null;}})()"
 
     /**
@@ -361,6 +381,8 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
     private var loadingDetail: String? = null
     /** Set when Settings asks an already-created dialog to open the homepage after init. */
     private var requestedInitialUrlOverride: String? = null
+    private var autoWatcher: AutoHomepageWatcher? = null
+    private var lastAutoState: HomepageAutoImportState? = null
 
     private lateinit var titleText: TextView
     private lateinit var urlText: TextView
@@ -393,6 +415,8 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
         probeWaiter = null
         ticker = null
         webView = null
+        autoWatcher = null
+        lastAutoState = null
 
         val pad = (12 * resources.displayMetrics.density).toInt()
         val container = LinearLayout(ctx).apply {
@@ -504,6 +528,9 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
     }
 
     private fun refreshStateStatus(detail: String? = loadingDetail) {
+        // Automatic-homepage states take precedence once the page is visible; navigation
+        // start clears lastAutoState before lifecycle loading messages are shown again.
+        if (lastAutoState != null) return
         showStatus(CrestBrowserStatus.line(currentTiming().state, currentTiming().elapsedLoadingMs(), detail))
     }
 
@@ -536,6 +563,131 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
         probeWaiter?.cancel()
         probeWaiter = null
         importRunId++
+    }
+
+    private fun stopAutoWatcher() {
+        autoWatcher?.stop()
+        autoWatcher = null
+        lastAutoState = null
+    }
+
+    private fun showAutoState(
+        state: HomepageAutoImportState,
+        cardCount: Int? = null,
+        detail: String? = null
+    ) {
+        if (dialog?.isShowing != true) return
+        lastAutoState = state
+        showStatus(CrestHomepageAutoImport.statusText(state, cardCount, detail))
+    }
+
+    /**
+     * Starts continuous lightweight observation of the visible page without reloading.
+     * The watcher is Android-main-thread polling only; full HTML is serialized at most once
+     * after a stable homepage listing is confirmed.
+     */
+    private fun startAutoWatcherIfEnabled(web: WebView) {
+        if (!CrestSettings.isAutoImportHomepageEnabled()) return
+        if (navigationFailed) return
+        if (autoWatcher != null || webView !== web) return
+        val watcher = AutoHomepageWatcher(
+            webView = web,
+            isEnabled = { CrestSettings.isAutoImportHomepageEnabled() },
+            onDecision = { decision ->
+                if (dialog?.isShowing == true && webView === web) {
+                    showAutoState(decision.state, decision.cardCount)
+                }
+            },
+            onCaptureStart = { cardCount ->
+                if (dialog?.isShowing == true && webView === web) {
+                    showAutoState(
+                        HomepageAutoImportState.IMPORTING_HOMEPAGE,
+                        cardCount,
+                        "$cardCount video cards detected."
+                    )
+                }
+            },
+            onCapture = { probe ->
+                if (dialog?.isShowing == true && webView === web) {
+                    handleAutoCapture(probe)
+                }
+            },
+            onCaptureError = { reason ->
+                if (dialog?.isShowing == true && webView === web) {
+                    autoWatcher = null
+                    showAutoState(HomepageAutoImportState.IMPORT_FAILED, detail = reason)
+                } else {
+                    autoWatcher = null
+                }
+            }
+        )
+        autoWatcher = watcher
+        watcher.start()
+    }
+
+    private fun handleAutoCapture(probe: WebViewPageProbe) {
+        val check = CrestHomepageAutoImport.checkCapturedHomepage(probe)
+        when (check) {
+            is HomepageCaptureCheck.Rejected -> {
+                stopAutoWatcher()
+                showAutoState(check.state, detail = check.reason)
+                logTiming("automatic homepage capture rejected")
+            }
+            is HomepageCaptureCheck.Accepted -> {
+                when (val outcome = CrestImportedPages.save(check.url, check.html)) {
+                    is ImportSaveResult.Rejected -> {
+                        stopAutoWatcher()
+                        showAutoState(
+                            HomepageAutoImportState.IMPORT_FAILED,
+                            detail = outcome.message
+                        )
+                        logTiming("automatic homepage import rejected")
+                    }
+                    is ImportSaveResult.Success -> {
+                        val snapshot = outcome.snapshot
+                        // The watcher already stopped itself after the single capture.
+                        autoWatcher = null
+                        val refreshLine = refreshCloudStreamIfNeeded(snapshot, outcome.changed)
+                        lastAutoState = HomepageAutoImportState.HOMEPAGE_IMPORTED
+                        showStatus(buildString {
+                            append(CrestHomepageAutoImport.successMessage(snapshot.cardCount))
+                            if (!refreshLine.isNullOrBlank()) {
+                                append('\n')
+                                append(refreshLine)
+                            }
+                        })
+                        val ctx = context?.applicationContext
+                        if (ctx != null) {
+                            Toast.makeText(ctx, "Homepage imported", Toast.LENGTH_SHORT).show()
+                        }
+                        onSnapshotChanged?.invoke()
+                        logTiming("automatic homepage import finished")
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Invokes CloudStream's host refresh only for a changed, persisted root-homepage
+     * snapshot. Returns an optional status line (unchanged note or safe fallback message).
+     */
+    private fun refreshCloudStreamIfNeeded(
+        snapshot: ImportedPageSnapshot,
+        changed: Boolean
+    ): String? {
+        return when (
+            CrestHomepageAutoImport.refreshHomeAfterImport(snapshot, changed) {
+                CrestCloudStreamRefresh.requestHomeReload()
+            }
+        ) {
+            HomepageRefreshOutcome.REFRESHED -> null
+            HomepageRefreshOutcome.SKIPPED_UNCHANGED ->
+                "Homepage unchanged — the existing snapshot was kept and CloudStream refresh was skipped."
+            HomepageRefreshOutcome.UNAVAILABLE ->
+                CrestHomepageAutoImport.REFRESH_FALLBACK_MESSAGE
+            HomepageRefreshOutcome.NOT_HOMEPAGE -> null
+        }
     }
 
     private fun allowNavigation(rawUrl: String?): Boolean {
@@ -646,13 +798,28 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
             currentTiming().markRestoredPageReady()
             stopTicker()
             setImportEnabled(true)
-            showStatus(
-                CrestBrowserStatus.line(
-                    CrestBrowserState.READY,
-                    null,
-                    "Open page kept — press Import Current Page to import this exact URL."
+            if (CrestSettings.isAutoImportHomepageEnabled()) {
+                startAutoWatcherIfEnabled(web)
+                if (autoWatcher != null) {
+                    showAutoState(HomepageAutoImportState.WAITING_FOR_WEBSITE)
+                } else {
+                    showStatus(
+                        CrestBrowserStatus.line(
+                            CrestBrowserState.READY,
+                            null,
+                            "Open page kept — press Import Current Page to import this exact URL."
+                        )
+                    )
+                }
+            } else {
+                showStatus(
+                    CrestBrowserStatus.line(
+                        CrestBrowserState.READY,
+                        null,
+                        "Open page kept — press Import Current Page to import this exact URL."
+                    )
                 )
-            )
+            }
         } else {
             // A load was still in progress when the dialog was dismissed; keep the same
             // WebView and let reattached callbacks finish it without reloading.
@@ -669,6 +836,7 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
     }
 
     private fun prepareNavigationUi(url: String?) {
+        stopAutoWatcher()
         cancelProbeWait()
         navigationInProgress = true
         navigationFailed = false
@@ -735,6 +903,7 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
             return
         }
 
+        stopAutoWatcher()
         cancelProbeWait()
         setImportEnabled(false)
         showStatus("Checking that the page has finished rendering…")
@@ -797,9 +966,21 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
                 val type = snapshot.pageType?.displayName ?: "Unidentified page"
                 val pageTitle = snapshot.title.ifBlank { "(untitled)" }
                 val safeUrl = CrestAccessDiagnostics.redactSecrets(snapshot.url)
+                val isHomepage = snapshot.url == ImportedPagesStore.SITE_HOME_URL &&
+                    snapshot.pageType == ImportedPageType.LISTING
+                val refreshLine = if (isHomepage) {
+                    refreshCloudStreamIfNeeded(snapshot, outcome.changed)
+                } else {
+                    null
+                }
                 val headline = when {
-                    snapshot.url == ImportedPagesStore.SITE_HOME_URL ->
-                        "Homepage imported successfully — ${snapshot.cardCount} video cards detected."
+                    isHomepage -> buildString {
+                        append(CrestHomepageAutoImport.successMessage(snapshot.cardCount))
+                        if (!refreshLine.isNullOrBlank()) {
+                            append('\n')
+                            append(refreshLine)
+                        }
+                    }
                     snapshot.pageType == ImportedPageType.SEARCH ->
                         "Search results imported successfully — ${snapshot.cardCount} video cards detected."
                     snapshot.pageType == ImportedPageType.LISTING ->
@@ -886,10 +1067,14 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
                 currentTiming().markFirstVisible()
                 progressBar.visibility = View.GONE
                 val effectiveUrl = url ?: view?.url
+                val visibleWeb = webView
                 if (!navigationFailed && CrestImportedPages.isAllowedUrl(effectiveUrl)) {
                     // Structural import can proceed from the visible DOM without waiting
                     // for every image/ad/script to finish loading.
                     setImportEnabled(true)
+                    // Start automatic root-homepage observation as soon as the page is
+                    // visible so manual verification and slow assets do not block import.
+                    if (visibleWeb != null) startAutoWatcherIfEnabled(visibleWeb)
                 }
                 refreshStateStatus()
                 logTiming("first visible content")
@@ -934,19 +1119,30 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
                 currentTiming().markPageFinished()
                 stopTicker()
                 loadingDetail = null
-                showStatus(
-                    CrestBrowserStatus.line(
-                        CrestBrowserState.READY,
-                        currentTiming().elapsedLoadingMs(),
-                        "Press Import Current Page to import this exact URL into Crest."
+                val finishedWeb = webView
+                if (CrestSettings.isAutoImportHomepageEnabled() && finishedWeb != null) {
+                    if (autoWatcher == null && lastAutoState == null) {
+                        startAutoWatcherIfEnabled(finishedWeb)
+                        if (autoWatcher != null) {
+                            showAutoState(HomepageAutoImportState.WAITING_FOR_WEBSITE)
+                        }
+                    }
+                } else {
+                    showStatus(
+                        CrestBrowserStatus.line(
+                            CrestBrowserState.READY,
+                            currentTiming().elapsedLoadingMs(),
+                            "Press Import Current Page to import this exact URL into Crest."
+                        )
                     )
-                )
+                }
                 logTiming("main frame complete")
             }
 
             private fun handleMainFrameError(description: String?) {
                 navigationInProgress = false
                 navigationFailed = true
+                stopAutoWatcher()
                 cancelProbeWait()
                 setImportEnabled(false)
                 progressBar.visibility = View.GONE
@@ -984,6 +1180,7 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
                 handler?.cancel()
                 navigationInProgress = false
                 navigationFailed = true
+                stopAutoWatcher()
                 cancelProbeWait()
                 setImportEnabled(false)
                 progressBar.visibility = View.GONE
@@ -1006,6 +1203,7 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
                 if (webView === target) webView = null
                 navigationInProgress = false
                 navigationFailed = true
+                stopAutoWatcher()
                 cancelProbeWait()
                 setImportEnabled(false)
                 progressBar.visibility = View.GONE
@@ -1049,6 +1247,7 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
      * the manager safely destroys it at the lifecycle boundary.
      */
     private fun cleanupForReuse() {
+        stopAutoWatcher()
         cancelProbeWait()
         stopTicker()
         val web = webView
@@ -1225,6 +1424,105 @@ private class ImportProbeWaiter(
     fun cancel() {
         stopped = true
         handler.removeCallbacksAndMessages(null)
+    }
+}
+
+/**
+ * Continuous lightweight observer for automatic root-homepage import. It polls the
+ * non-serializing [CrestHomepageAutoImport.READINESS_SCRIPT] until [HomepageAutoImportDetector]
+ * confirms a stable listing, then serializes the document exactly once with
+ * [CrestHomepageAutoImport.CAPTURE_SCRIPT]. It never reloads, never clicks or solves
+ * challenges, never reads cookies/storage, and stops on dismissal or navigation.
+ */
+private class AutoHomepageWatcher(
+    private val webView: WebView,
+    private val isEnabled: () -> Boolean,
+    private val onDecision: (HomepageAutoImportDecision) -> Unit,
+    private val onCaptureStart: (Int) -> Unit,
+    private val onCapture: (WebViewPageProbe) -> Unit,
+    private val onCaptureError: (String) -> Unit,
+    private val pollIntervalMs: Long = AUTO_IMPORT_POLL_INTERVAL_MS
+) {
+    private val handler = Handler(Looper.getMainLooper())
+    private val detector = HomepageAutoImportDetector()
+    private var stopped = false
+    private var capturing = false
+
+    fun start() {
+        stop()
+        stopped = false
+        capturing = false
+        detector.reset()
+        schedule(0L)
+    }
+
+    fun stop() {
+        stopped = true
+        capturing = false
+        handler.removeCallbacksAndMessages(null)
+    }
+
+    private fun schedule(delayMs: Long) {
+        if (stopped || capturing) return
+        handler.postDelayed({
+            if (!stopped && !capturing) probe()
+        }, delayMs)
+    }
+
+    private fun probe() {
+        if (stopped || capturing) return
+        if (!isEnabled()) {
+            stop()
+            return
+        }
+        try {
+            webView.evaluateJavascript(
+                CrestHomepageAutoImport.READINESS_SCRIPT,
+                ValueCallback { raw ->
+                    if (stopped || capturing) return@ValueCallback
+                    val snapshot = CrestJavascriptResult.decodeReadiness(raw)
+                    val decision = detector.observe(snapshot)
+                    onDecision(decision)
+                    if (decision.shouldCapture && decision.cardCount != null) {
+                        capture(decision.cardCount)
+                    } else {
+                        schedule(pollIntervalMs)
+                    }
+                }
+            )
+        } catch (_: Throwable) {
+            schedule(pollIntervalMs)
+        }
+    }
+
+    private fun capture(cardCount: Int) {
+        if (stopped || capturing) return
+        capturing = true
+        onCaptureStart(cardCount)
+        try {
+            webView.evaluateJavascript(
+                CrestHomepageAutoImport.CAPTURE_SCRIPT,
+                ValueCallback { raw ->
+                    if (stopped) return@ValueCallback
+                    stopped = true
+                    val probe = CrestJavascriptResult.decodeProbe(raw)
+                    if (probe == null) {
+                        onCaptureError(
+                            "The homepage HTML could not be read (JavaScript returned no result)."
+                        )
+                    } else {
+                        onCapture(probe)
+                    }
+                }
+            )
+        } catch (_: Throwable) {
+            stopped = true
+            onCaptureError("The homepage HTML could not be read.")
+        }
+    }
+
+    companion object {
+        const val AUTO_IMPORT_POLL_INTERVAL_MS = 700L
     }
 }
 

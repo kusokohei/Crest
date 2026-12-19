@@ -17,6 +17,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.AppCompatButton
 import androidx.appcompat.widget.AppCompatTextView
+import androidx.appcompat.widget.SwitchCompat
 import androidx.coordinatorlayout.widget.CoordinatorLayout
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
@@ -60,6 +61,7 @@ class CrestSettingsFragment : BottomSheetDialogFragment() {
     private lateinit var browserCardsRow: CrestInfoRow
     private lateinit var browserTimeRow: CrestInfoRow
     private lateinit var browserHomepageWarning: AppCompatTextView
+    private lateinit var autoImportSwitch: SwitchCompat
     private lateinit var openBrowserButton: AppCompatButton
     private lateinit var openHomepageButton: AppCompatButton
 
@@ -224,7 +226,7 @@ class CrestSettingsFragment : BottomSheetDialogFragment() {
         })
         titles.addView(CrestUi.bodyText(
             ctx,
-            "Crest extension v${CrestSettingsStatus.EXTENSION_VERSION} · Manual import + Authorized API",
+            "Crest extension v${CrestSettingsStatus.EXTENSION_VERSION} · Automatic homepage import + Authorized API",
             11f
         ).apply {
             alpha = 0.82f
@@ -271,6 +273,28 @@ class CrestSettingsFragment : BottomSheetDialogFragment() {
             setPadding(0, CrestUi.dp(ctx, 8), 0, 0)
         }
         card.addView(browserReadinessText)
+
+        autoImportSwitch = SwitchCompat(ctx).apply {
+            text = "Automatically import homepage after it loads"
+            textSize = 13f
+            isChecked = CrestSettings.isAutoImportHomepageEnabled()
+            setPadding(0, CrestUi.dp(ctx, 4), 0, 0)
+            setOnCheckedChangeListener { _, checked ->
+                CrestSettings.setAutoImportHomepageEnabled(checked)
+                bindBrowser(System.currentTimeMillis())
+            }
+        }
+        card.addView(autoImportSwitch, CrestUi.childParams(ctx, topDp = 8))
+        card.addView(CrestUi.bodyText(
+            ctx,
+            "When enabled, Crest observes the visible browser and imports the root homepage " +
+                "only after the video listing has a stable card count. Complete any verification " +
+                "manually; Crest never clicks challenges or reloads the page.",
+            11.5f
+        ).apply {
+            setPadding(0, CrestUi.dp(ctx, 4), 0, 0)
+            alpha = 0.9f
+        })
 
         card.addView(CrestUi.divider(ctx, 12, 4))
         browserLastPageRow = CrestInfoRow(ctx, "Last imported page")
@@ -542,9 +566,22 @@ class CrestSettingsFragment : BottomSheetDialogFragment() {
 
     private fun bindBrowser(now: Long) {
         browserBadge.bind(CrestSettingsStatus.browserBadge(available = true))
-        browserReadinessText.text =
-            "The visible browser is available for manual verification and page import. Browser " +
-                "readiness is separate from Crest's normal HTTP connection and is never shown as Connected."
+        val autoImportOn = CrestSettings.isAutoImportHomepageEnabled()
+        if (::autoImportSwitch.isInitialized && autoImportSwitch.isChecked != autoImportOn) {
+            autoImportSwitch.isChecked = autoImportOn
+        }
+        browserReadinessText.text = buildString {
+            append("The visible browser is available for manual verification and page import.")
+            append(
+                if (autoImportOn) {
+                    " Automatic homepage import is enabled: after manual verification, the root " +
+                        "homepage listing is imported once its card count is stable."
+                } else {
+                    " Automatic homepage import is disabled: use Import Current Page in the browser."
+                }
+            )
+            append(" Browser readiness is separate from Crest's normal HTTP connection and is never shown as Connected.")
+        }
         val last = snapshots.firstOrNull()
         if (last == null) {
             browserLastPageRow.setValue("No page imported yet", muted = true)
@@ -861,8 +898,9 @@ class CrestSettingsFragment : BottomSheetDialogFragment() {
             ctx,
             title = "Reset Crest settings?",
             message = "This clears the saved API base URL, API key, Bearer token, and last diagnostics, " +
-                "reverting to Original HTML Source. Imported page snapshots are kept and must be cleared " +
-                "separately. Browser cookies and storage are not touched.",
+                "reverting to Original HTML Source and re-enabling automatic homepage import. " +
+                "Imported page snapshots are kept and must be cleared separately. Browser cookies and " +
+                "storage are not touched.",
             confirmLabel = "Reset",
             destructive = true
         ) {
