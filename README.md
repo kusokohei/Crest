@@ -5,7 +5,7 @@ Single-provider CloudStream extension project for **Crest** (`com.crest`), fixed
 - Main site: `https://uncutmaza.cc`
 - Search: `https://uncutmaza.cc/?s={query}`
 
-> **Status:** Crest v4.2 — parser, source extraction, diagnostics, security, Settings upgrades, and **manual WebView page import** are implemented and covered by local deterministic unit tests. The live website currently responds to ordinary HTTP requests with `HTTP 403` and `CF-Mitigated: challenge`. Crest reports that accurately and **does not** bypass Cloudflare challenges. A visible browser in Settings lets you complete verification manually and explicitly import the current page for Crest to parse.
+> **Status:** Crest v4.3 (extension version 6) — parser, source extraction, diagnostics, security, modern bottom-sheet Settings, and **manual WebView page import** are implemented and covered by local deterministic unit tests. The live website currently responds to ordinary HTTP requests with `HTTP 403` and `CF-Mitigated: challenge`. Crest reports that accurately and **does not** bypass Cloudflare challenges. A visible browser in Settings lets you complete verification manually and explicitly import the current page for Crest to parse.
 
 ## Features
 
@@ -16,13 +16,13 @@ Single-provider CloudStream extension project for **Crest** (`com.crest`), fixed
 - **Networking/security:** same-origin API credential scoping, HTTPS-only Authorized API base URLs, credential stripping on cross-origin redirects, manual redirect loop/limit protection for credentialed requests, coroutine cancellation propagation, and redacted diagnostics.
 - **Sanitized diagnostics:** only method, redacted URLs, status, Content-Type, Server, CF-Mitigated, CF-Ray, manual redirect hops, and classification are recorded. Cookies, clearance tokens, authorization values, API keys, and session credentials are never logged or exported.
 - **Manual WebView page import:** a visible browser (`CrestWebsiteWebViewDialog`) opens `https://uncutmaza.cc/` for manual Cloudflare verification and normal browsing. Import stays disabled until navigation finishes; pressing **Import Current Page** reads a structured readiness probe (`readyState`, URL, title, rendered HTML, body text, card/detail/video counts) via `evaluateJavascript`, waits up to 8 seconds for rendered content, rejects `about:blank`/empty documents/unsupported pages, and stores a bounded snapshot (canonical URL, HTML, title, card count, timestamp, detected page type) in app-private files. Feedback reports page type, title, card count, HTML size, canonical URL, and import time. No cookies, `cf_clearance`, or authentication tokens are read, exported, or replayed.
-- **Settings:** Connection, Website Browser, Actions, and Authorized API sections; Open UncutMaza Website; last imported page and timestamp; Clear Imported Pages; Test Connection; Copy Diagnostics; collapsed Technical Details; password-style credential fields; HTTPS requirement; challenge explanation; confirmation before clearing settings.
+- **Settings:** modern dark bottom-sheet UI with rounded cards, status badges, reusable UI helpers (`CrestUi`), and honest connection statuses (`CrestSettingsStatus`). Sections: Website Browser (site status, last import details, Open Website Browser/Refresh), Provider Connection (separate Original HTML, imported snapshot, and Authorized API statuses; Test Connection), collapsible Authorized API (HTTPS validation, password fields with show/hide, Save/Clear), Diagnostics (Technical Details collapsed by default, Test Connection, Copy Diagnostics), Imported Pages (count, last page, type, cards, timestamp, expiry, View Saved Page Summaries, Clear), and Danger Zone (confirmed Clear API configuration, Clear imported pages, Reset Crest settings). The website browser is reused when already open and resumes the last visited page.
 
 ## Structure
 
 - `settings.gradle.kts` — Gradle settings and module inclusion.
 - `build.gradle.kts` — Shared Android/Kotlin/CloudStream configuration (`AGP 8.7.3`, `Kotlin 2.4.0`, `compileSdk 35`, `minSdk 21`, Jackson pinned to `2.13.1`).
-- `Crest/build.gradle.kts` — Plugin metadata (version `5`, description, authors, status, TV types, language).
+- `Crest/build.gradle.kts` — Plugin metadata (version `6`, description, authors, status, TV types, language).
 - `Crest/src/main/kotlin/com/crest/CrestPlugin.kt` — `@CloudstreamPlugin` entry point registering `CrestProvider` and settings.
 - `Crest/src/main/kotlin/com/crest/CrestProvider.kt` — `MainAPI` integration, quality mapping, subtitle emission, extractor integration.
 - `Crest/src/main/kotlin/com/crest/CrestParser.kt` — Plain Jsoup parsing, HTML-string entry points (`parseListingHtml`, `parseDetailHtml`, `parseVideoSourcesHtml`), and URL normalization helpers.
@@ -32,7 +32,7 @@ Single-provider CloudStream extension project for **Crest** (`com.crest`), fixed
 - `Crest/src/main/kotlin/com/crest/CrestDataSource.kt` — Data-source abstraction, HTML source (with exact-URL imported-snapshot lookup), and clearly unconfigured API source.
 - `Crest/src/main/kotlin/com/crest/CrestNetwork.kt` — HTTP transport abstraction, headers, redirect protections, HTTPS-only API validation, cancellation propagation.
 - `Crest/src/main/kotlin/com/crest/CrestAccessDiagnostics.kt` — HTTP response classification, redaction, sanitized traffic record.
-- `Crest/src/main/kotlin/com/crest/CrestSettings.kt` / `CrestSettingsFragment.kt` — Settings persistence and dialog.
+- `Crest/src/main/kotlin/com/crest/CrestSettings.kt` / `CrestSettingsFragment.kt` / `CrestUi.kt` / `CrestSettingsStatus.kt` — Settings persistence, bottom-sheet UI, reusable view helpers, and pure honest-status model.
 - `Crest/src/test/kotlin/com/crest/` — Deterministic JUnit tests using local HTML fixtures.
 
 ## Cloudflare access limitation

@@ -1,8 +1,11 @@
 // Use an integer for CloudStream plugin version numbers.
-version = 5
+version = 6
 
 dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
+    // Provided by the CloudStream host at runtime (its own settings sheets use it).
+    // compileOnly keeps Material out of the .cs3 package.
+    compileOnly("com.google.android.material:material:1.12.0")
 }
 
 cloudstream {

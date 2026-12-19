@@ -229,6 +229,9 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
     /** Invoked on the main thread after a snapshot is saved, so Settings can refresh. */
     var onSnapshotChanged: (() -> Unit)? = null
 
+    /** Invoked on the main thread when the browser dialog is dismissed. */
+    var onDialogDismissed: (() -> Unit)? = null
+
     @SuppressLint("SetJavaScriptEnabled", "SetTextI18n")
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
         val ctx = requireContext()
@@ -488,6 +491,11 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
                 }
                 cancelProbeWait()
                 setImportEnabled(true)
+                // Remember the last page the user actually visited so reopening the
+                // browser resumes there instead of reloading the homepage each time.
+                if (CrestImportedPages.isAllowedUrl(url)) {
+                    lastVisitedUrl = url
+                }
                 showStatus("Page loaded. Press Import Current Page to import this exact URL into Crest.")
             }
 
@@ -565,10 +573,10 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
         container.addView(statusText)
 
         val restoredUrl = savedInstanceState?.getString(STATE_CURRENT_URL)
-        val initialUrl = if (CrestImportedPages.isAllowedUrl(restoredUrl)) {
-            restoredUrl!!
-        } else {
-            ImportedPagesStore.SITE_HOME_URL
+        val initialUrl = when {
+            CrestImportedPages.isAllowedUrl(restoredUrl) -> restoredUrl!!
+            CrestImportedPages.isAllowedUrl(lastVisitedUrl) -> lastVisitedUrl!!
+            else -> ImportedPagesStore.SITE_HOME_URL
         }
         progressBar.progress = 0
         progressBar.visibility = View.VISIBLE
@@ -590,6 +598,7 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
 
     override fun onDismiss(dialog: DialogInterface) {
         cleanupWebView()
+        onDialogDismissed?.invoke()
         super.onDismiss(dialog)
     }
 
@@ -690,6 +699,23 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
     }
 
     companion object {
+        const val TAG = "CrestWebsiteWebViewDialog"
         private const val STATE_CURRENT_URL = "crest_website_current_url"
+
+        /** Last allowed page visited in this process, reused when reopening the browser. */
+        @Volatile
+        private var lastVisitedUrl: String? = null
+
+        /**
+         * Points the currently shown browser (if any) at fresh callbacks so a recreated
+         * Settings sheet still refreshes after imports or dismissal.
+         */
+        fun attachCallbacks(
+            existing: CrestWebsiteWebViewDialog,
+            onChanged: () -> Unit
+        ) {
+            existing.onSnapshotChanged = onChanged
+            existing.onDialogDismissed = onChanged
+        }
     }
 }

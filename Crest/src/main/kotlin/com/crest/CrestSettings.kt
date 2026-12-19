@@ -39,6 +39,7 @@ object CrestSettings {
     private const val KEY_BEARER_TOKEN = "bearer_token"
     private const val KEY_LAST_STATUS = "last_status"
     private const val KEY_LAST_TRAFFIC = "last_traffic"
+    private const val KEY_LAST_CLASSIFICATION = "last_classification"
 
     @Volatile
     private var store: CrestKeyValueStore? = null
@@ -88,10 +89,27 @@ object CrestSettings {
         return null
     }
 
+    /**
+     * Removes only the saved API credentials, leaving diagnostics, status history, and
+     * imported page snapshots untouched. Active mode reverts to Original HTML Source.
+     */
+    fun clearCredentials() {
+        val s = store ?: return
+        s.putString(KEY_API_BASE_URL, "")
+        s.putString(KEY_API_KEY, "")
+        s.putString(KEY_BEARER_TOKEN, "")
+    }
+
     fun getLastStatus(): String {
         return store?.getString(KEY_LAST_STATUS)
             ?.takeIf { it.isNotBlank() }
             ?: "Not tested yet."
+    }
+
+    /** Classification of the most recent connection test, or null when never tested. */
+    fun getLastClassification(): AccessStatus? {
+        val name = store?.getString(KEY_LAST_CLASSIFICATION)?.takeIf { it.isNotBlank() } ?: return null
+        return AccessStatus.values().firstOrNull { it.name == name }
     }
 
     fun setLastStatus(diagnostic: DiagnosticResult) {
@@ -105,6 +123,7 @@ object CrestSettings {
         store?.putString(KEY_LAST_STATUS, safeSummary)
         // Keep only the latest sanitized traffic record; no request history is retained.
         store?.putString(KEY_LAST_TRAFFIC, diagnostic.traffic?.format().orEmpty())
+        store?.putString(KEY_LAST_CLASSIFICATION, diagnostic.status.name)
     }
 
     /**
