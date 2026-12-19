@@ -1,6 +1,7 @@
-package com.crest
+﻿package com.crest
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.Dialog
 import android.content.DialogInterface
 import android.graphics.Bitmap
@@ -11,17 +12,19 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.TextUtils
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -49,6 +52,26 @@ data class WebViewPageProbe(
 
     val hasMeaningfulContent: Boolean
         get() = cardCount > 0 || hasDetailTitle || videoCount > 0 || bodyTextLength > 0
+}
+
+/**
+ * Lightweight readiness observation used while polling on Import. It never serializes
+ * page HTML; the full document is read at most once when the import is actually saved.
+ */
+data class WebViewReadiness(
+    val url: String,
+    val title: String,
+    val readyState: String,
+    val bodyTextLength: Int,
+    val cardCount: Int,
+    val hasDetailTitle: Boolean,
+    val videoCount: Int,
+    val bodyTextSample: String
+) {
+    val isComplete: Boolean get() = readyState.equals("complete", ignoreCase = true)
+    val isInteractive: Boolean get() = readyState.equals("interactive", ignoreCase = true)
+    val hasStructuralContent: Boolean
+        get() = cardCount > 0 || hasDetailTitle || videoCount > 0
 }
 
 /**
@@ -125,6 +148,51 @@ object CrestJavascriptResult {
             null
         }
     }
+
+    /**
+     * Decodes the lightweight snapshot returned by [CrestImportReadiness.READINESS_SCRIPT].
+     * Decoded exactly once; rejects null/error output, JSON string literals, and non-objects.
+     */
+    fun decodeReadiness(raw: String?): WebViewReadiness? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed == "null") return null
+        return try {
+            val node = mapper.readTree(trimmed)
+            if (node == null || !node.isObject) return null
+
+            fun text(name: String): String {
+                val value = node.get(name)
+                return if (value != null && value.isTextual) value.asText() else ""
+            }
+
+            fun number(name: String): Int {
+                val value = node.get(name)
+                return if (value != null && value.isNumber) {
+                    value.asInt().coerceAtLeast(0)
+                } else {
+                    0
+                }
+            }
+
+            fun flag(name: String): Boolean {
+                val value = node.get(name)
+                return value != null && value.isBoolean && value.asBoolean()
+            }
+
+            WebViewReadiness(
+                url = text("url"),
+                title = text("title"),
+                readyState = text("readyState"),
+                bodyTextLength = number("bodyTextLength"),
+                cardCount = number("cardCount"),
+                hasDetailTitle = flag("hasDetailTitle"),
+                videoCount = number("videoCount"),
+                bodyTextSample = text("bodyTextSample").take(400)
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
 }
 
 /**
@@ -161,6 +229,61 @@ object CrestImportReadiness {
             "videoCount:d.querySelectorAll('video').length," +
             "bodyTextSample:t.replace(/\\s+/g,' ').slice(0,400)" +
             "};}catch(e){return null;}})()"
+
+    /**
+     * Lightweight readiness script used only after the user presses Import Current Page.
+     * It reports URL/readyState/content markers without touching `outerHTML`, cookies, or
+     * storage, so repeated polling never serializes the full document.
+     */
+    const val READINESS_SCRIPT =
+        "(function(){try{" +
+            "var d=document;" +
+            "var t=d.body?(d.body.innerText||d.body.textContent||''):'';" +
+            "return {" +
+            "url:String(location.href||'')," +
+            "title:String(d.title||'')," +
+            "readyState:String(d.readyState||'')," +
+            "bodyTextLength:t.length," +
+            "cardCount:d.querySelectorAll('a[data-title]').length," +
+            "hasDetailTitle:!!d.querySelector('h1.entry-title')," +
+            "videoCount:d.querySelectorAll('video').length," +
+            "bodyTextSample:t.replace(/\\s+/g,' ').slice(0,400)" +
+            "};}catch(e){return null;}})()"
+
+    /**
+     * Checks the lightweight observation without serializing HTML. Structural content
+     * (listing cards, detail title, video elements, or no-results text) is accepted as
+     * soon as the DOM is `interactive`, so imports do not wait for every thumbnail, ad,
+     * or third-party resource before reading a structurally valid page.
+     */
+    fun checkLightweight(snapshot: WebViewReadiness?): Readiness {
+        if (snapshot == null) return Readiness.WAIT
+        if (snapshot.url.isNotBlank() && ImportedPagesStore.canonicalize(snapshot.url) == null) {
+            return Readiness.INVALID_URL
+        }
+        if (ImportedPagesStore.canonicalize(snapshot.url) == null) return Readiness.INVALID_URL
+        val structurallyReady = snapshot.hasStructuralContent ||
+            ImportedPagesStore.looksLikeNoResultsText(snapshot.bodyTextSample)
+        if (!structurallyReady) return Readiness.WAIT
+        return if (snapshot.isComplete || snapshot.isInteractive) Readiness.READY else Readiness.WAIT
+    }
+
+    /**
+     * Final check on the full probe taken once on Import. Like [isReadyForImport] it
+     * requires an allowed origin, non-empty non-skeleton HTML, and structural content,
+     * but accepts an `interactive` document so slow images/ads cannot block a valid import.
+     */
+    fun isReadyForImportIncludingEarly(probe: WebViewPageProbe?): Boolean {
+        if (probe == null) return false
+        if (ImportedPagesStore.canonicalize(probe.url) == null) return false
+        if (probe.html.isBlank()) return false
+        if (ImportedPagesStore.isEmptyDocumentSkeleton(probe.html)) return false
+        val structurallyReady = probe.cardCount > 0 || probe.hasDetailTitle ||
+            probe.videoCount > 0 || ImportedPagesStore.looksLikeNoResultsText(probe.bodyTextSample)
+        if (!structurallyReady) return false
+        return probe.readyState.equals("complete", ignoreCase = true) ||
+            probe.readyState.equals("interactive", ignoreCase = true)
+    }
 
     /**
      * True when the navigation has completed (`document.readyState == "complete"`),
@@ -212,10 +335,12 @@ object CrestImportReadiness {
  * `evaluateJavascript` call, validated against the UncutMaza HTTPS origin, and saved
  * as a page snapshot for Crest's existing parser.
  *
- * Import Current Page stays disabled while a navigation is in progress. On click, the
- * dialog waits (up to [CrestImportReadiness.MAX_RENDER_WAIT_MS]) for
- * `document.readyState == "complete"` and rendered content such as `a[data-title]`
- * cards or `h1.entry-title` before accepting the page. It never imports the initial
+ * The dialog appears immediately and renders progressively; once the page is visible,
+ * Import Current Page is available. On click, readiness is polled with a lightweight
+ * script (no HTML serialization) for up to [CrestImportReadiness.MAX_RENDER_WAIT_MS].
+ * Structurally valid interactive content such as `a[data-title]` cards or
+ * `h1.entry-title` is accepted without waiting for all thumbnails/ads, and the full
+ * `outerHTML` probe runs at most once per explicit import. It never imports the initial
  * empty document or `about:blank`.
  *
  * This dialog never reads or exports cookies, never touches `cf_clearance`, never
@@ -224,7 +349,23 @@ object CrestImportReadiness {
  */
 class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
     private var webView: WebView? = null
-    private var probeWaiter: ProbeWaiter? = null
+    private var probeWaiter: ImportProbeWaiter? = null
+    private var ticker: LoadingTicker? = null
+    private var timing: CrestWebViewTiming? = null
+    private var attachedActivity: Activity? = null
+    private var navigationInProgress = false
+    private var navigationFailed = false
+    private var contentCommitted = false
+    private var importRunId = 0
+    private var lastProgress = 0
+    private var loadingDetail: String? = null
+
+    private lateinit var titleText: TextView
+    private lateinit var urlText: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var webSlot: FrameLayout
+    private lateinit var statusText: TextView
+    private lateinit var importButton: Button
 
     /** Invoked on the main thread after a snapshot is saved, so Settings can refresh. */
     var onSnapshotChanged: (() -> Unit)? = null
@@ -232,34 +373,45 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
     /** Invoked on the main thread when the browser dialog is dismissed. */
     var onDialogDismissed: (() -> Unit)? = null
 
-    @SuppressLint("SetJavaScriptEnabled", "SetTextI18n")
+    @SuppressLint("SetTextI18n")
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
         val ctx = requireContext()
+        val activity = requireActivity()
+        attachedActivity = activity
         // Ensure storage is ready even if the settings screen was opened first.
         CrestSettings.init(ctx)
         CrestImportedPages.init(ctx)
 
-        val pad = (12 * resources.displayMetrics.density).toInt()
+        timing = CrestWebViewTiming()
+        navigationInProgress = false
+        navigationFailed = false
+        contentCommitted = false
+        lastProgress = 0
+        loadingDetail = null
+        probeWaiter = null
+        ticker = null
+        webView = null
 
+        val pad = (12 * resources.displayMetrics.density).toInt()
         val container = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
         }
 
-        val titleText = TextView(ctx).apply {
+        titleText = TextView(ctx).apply {
             text = "UncutMaza"
             textSize = 16f
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        val urlText = TextView(ctx).apply {
+        urlText = TextView(ctx).apply {
             textSize = 11f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.MIDDLE
             setPadding(0, 2, 0, 4)
         }
-        val progressBar = ProgressBar(
+        progressBar = ProgressBar(
             ctx,
             null,
             android.R.attr.progressBarStyleHorizontal
@@ -268,290 +420,32 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
             max = 100
             visibility = View.GONE
         }
-
-        val statusText = TextView(ctx).apply {
-            textSize = 12f
-            setPadding(0, pad / 2, 0, 0)
-            text = "Complete verification manually if shown, browse to a page, then press Import Current Page."
-        }
-
-        fun showStatus(message: String) {
-            statusText.text = message
-        }
-
-        val web = WebView(ctx).apply {
+        webSlot = FrameLayout(ctx).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 (resources.displayMetrics.heightPixels * 0.52f).toInt()
             )
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                allowFileAccess = false
-                allowContentAccess = false
-                javaScriptCanOpenWindowsAutomatically = false
-                setSupportMultipleWindows(false)
-                loadsImagesAutomatically = true
-                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                useWideViewPort = true
-                loadWithOverviewMode = true
-                // Normal WebView browser storage (cookies/localStorage) is intentionally
-                // left enabled and untouched so manual verification persists. Crest never
-                // reads, exports, or replays these cookies.
-            }
         }
-        webView = web
-
-        val importButton = Button(ctx).apply {
-            text = "Import Current Page"
+        statusText = TextView(ctx).apply {
+            textSize = 12f
+            setPadding(0, pad / 2, 0, 0)
         }
-        fun setImportEnabled(enabled: Boolean) {
-            importButton.isEnabled = enabled
-            importButton.alpha = if (enabled) 1f else 0.5f
-        }
+        importButton = Button(ctx).apply { text = "Import Current Page" }
         setImportEnabled(false)
-
-        // Navigation state: Import stays disabled while a navigation is in progress or
-        // when the last main-frame load failed.
-        var navigationInProgress = true
-        var navigationFailed = false
-        var importRunId = 0
-
-        fun cancelProbeWait() {
-            probeWaiter?.cancel()
-            probeWaiter = null
-            importRunId++
-        }
-
-        fun allowNavigation(rawUrl: String?): Boolean {
-            if (CrestImportedPages.isAllowedUrl(rawUrl)) return true
-            showStatus("Blocked navigation: only https://uncutmaza.cc pages are allowed in this browser.")
-            return false
-        }
-
-        fun saveProbeAndReport(probe: WebViewPageProbe) {
-            if (dialog?.isShowing != true) return
-            setImportEnabled(true)
-            val currentUrl = probe.url
-            if (!CrestImportedPages.isAllowedUrl(currentUrl)) {
-                showStatus("Import failed: the current page is not an UncutMaza HTTPS page.")
-                return
-            }
-            when (val outcome = CrestImportedPages.save(currentUrl, probe.html)) {
-                is ImportSaveResult.Success -> {
-                    val snapshot = outcome.snapshot
-                    val type = snapshot.pageType?.displayName ?: "Unidentified page"
-                    val pageTitle = snapshot.title.ifBlank { "(untitled)" }
-                    val safeUrl = CrestAccessDiagnostics.redactSecrets(snapshot.url)
-                    val headline = when {
-                        snapshot.url == ImportedPagesStore.SITE_HOME_URL ->
-                            "Homepage imported successfully — ${snapshot.cardCount} video cards detected."
-                        snapshot.pageType == ImportedPageType.SEARCH ->
-                            "Search results imported successfully — ${snapshot.cardCount} video cards detected."
-                        snapshot.pageType == ImportedPageType.LISTING ->
-                            "Listing page imported successfully — ${snapshot.cardCount} video cards detected."
-                        snapshot.pageType == ImportedPageType.DETAIL ->
-                            "Detail page imported successfully."
-                        else -> "Page imported successfully."
-                    }
-                    showStatus(
-                        "$headline\n" +
-                            "Page type: $type\n" +
-                            "Page title: $pageTitle\n" +
-                            "Video cards: ${snapshot.cardCount}\n" +
-                            "HTML size: ${snapshot.html.length} chars\n" +
-                            "Canonical URL: $safeUrl\n" +
-                            "Imported at: ${ImportedPagesStore.formatTimestamp(snapshot.importedAtMillis)}"
-                    )
-                    onSnapshotChanged?.invoke()
-                    Toast.makeText(ctx.applicationContext, "Page imported", Toast.LENGTH_SHORT).show()
-                }
-
-                is ImportSaveResult.Rejected -> {
-                    showStatus("Import failed: ${outcome.message}")
-                    Toast.makeText(ctx.applicationContext, "Import failed", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-
-        importButton.setOnClickListener {
-            if (navigationInProgress) {
-                showStatus("The page is still loading. Wait for navigation to finish, then try importing again.")
-                return@setOnClickListener
-            }
-            if (navigationFailed) {
-                showStatus("Import failed: the page did not load successfully. Reload it, then try again.")
-                return@setOnClickListener
-            }
-            val currentUrl = web.url
-            if (!CrestImportedPages.isAllowedUrl(currentUrl)) {
-                showStatus("Import failed: the current page is not an UncutMaza HTTPS page.")
-                return@setOnClickListener
-            }
-
-            cancelProbeWait()
-            setImportEnabled(false)
-            showStatus("Checking that the page has finished rendering…")
-            val runId = importRunId
-            val waiter = ProbeWaiter(
-                webView = web,
-                onReady = { probe ->
-                    if (runId == importRunId && dialog?.isShowing == true) {
-                        saveProbeAndReport(probe)
-                    }
-                },
-                onInvalidUrl = { _ ->
-                    if (runId == importRunId && dialog?.isShowing == true) {
-                        setImportEnabled(true)
-                        showStatus("Import failed: the current page is not an UncutMaza HTTPS page.")
-                    }
-                },
-                onUnfinished = { probe ->
-                    if (runId == importRunId && dialog?.isShowing == true) {
-                        when {
-                            probe == null -> {
-                                setImportEnabled(true)
-                                showStatus(
-                                    "Import failed: the rendered page could not be read (JavaScript " +
-                                        "returned no result). Please try again."
-                                )
-                            }
-                            CrestImportReadiness.shouldAttemptSaveAfterTimeout(probe) -> {
-                                // Complete page with content but no supported markers: let the
-                                // import store explain precisely why it is rejected.
-                                saveProbeAndReport(probe)
-                            }
-                            else -> {
-                                setImportEnabled(true)
-                                showStatus(CrestImportReadiness.RENDERING_MESSAGE)
-                                Toast.makeText(
-                                    ctx.applicationContext,
-                                    "Page not ready",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
-                    }
-                }
-            )
-            probeWaiter = waiter
-            waiter.start()
-        }
-
-        web.webChromeClient = object : WebChromeClient() {
-            override fun onReceivedTitle(view: WebView?, title: String?) {
-                val safeTitle = title?.trim().orEmpty()
-                titleText.text = safeTitle.ifEmpty { "UncutMaza" }
-            }
-
-            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                progressBar.progress = newProgress
-                progressBar.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
-            }
-        }
-
-        web.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                return !allowNavigation(request?.url?.toString())
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                return !allowNavigation(url)
-            }
-
-            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                navigationInProgress = true
-                navigationFailed = false
-                cancelProbeWait()
-                setImportEnabled(false)
-                progressBar.progress = 0
-                progressBar.visibility = View.VISIBLE
-                urlText.text = CrestAccessDiagnostics.redactSecrets(url.orEmpty())
-                showStatus("Loading…")
-            }
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-                progressBar.visibility = View.GONE
-                navigationInProgress = false
-                if (!CrestImportedPages.isAllowedUrl(url)) {
-                    cancelProbeWait()
-                    setImportEnabled(false)
-                    showStatus("Blocked navigation: only https://uncutmaza.cc pages are allowed in this browser.")
-                    return
-                }
-                val safeTitle = view?.title?.trim().orEmpty()
-                titleText.text = safeTitle.ifEmpty { "UncutMaza" }
-                urlText.text = CrestAccessDiagnostics.redactSecrets(url.orEmpty())
-                if (navigationFailed) {
-                    cancelProbeWait()
-                    setImportEnabled(false)
-                    showStatus("Page failed to load. Reload it, then try importing again.")
-                    return
-                }
-                cancelProbeWait()
-                setImportEnabled(true)
-                // Remember the last page the user actually visited so reopening the
-                // browser resumes there instead of reloading the homepage each time.
-                if (CrestImportedPages.isAllowedUrl(url)) {
-                    lastVisitedUrl = url
-                }
-                showStatus("Page loaded. Press Import Current Page to import this exact URL into Crest.")
-            }
-
-            override fun onReceivedError(
-                view: WebView?,
-                request: WebResourceRequest?,
-                error: WebResourceError?
-            ) {
-                if (request?.isForMainFrame == true) {
-                    navigationInProgress = false
-                    navigationFailed = true
-                    cancelProbeWait()
-                    setImportEnabled(false)
-                    progressBar.visibility = View.GONE
-                    val description = CrestAccessDiagnostics.redactSecrets(error?.description?.toString())
-                    showStatus("Page failed to load${if (description.isBlank()) "" else ": $description"}.")
-                }
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun onReceivedError(view: WebView?, errorCode: Int, description: String?, failingUrl: String?) {
-                navigationInProgress = false
-                navigationFailed = true
-                cancelProbeWait()
-                setImportEnabled(false)
-                progressBar.visibility = View.GONE
-                val safe = CrestAccessDiagnostics.redactSecrets(description)
-                showStatus("Page failed to load${if (safe.isBlank()) "" else ": $safe"}.")
-            }
-
-            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                // Never proceed past certificate errors.
-                handler?.cancel()
-                navigationInProgress = false
-                navigationFailed = true
-                cancelProbeWait()
-                setImportEnabled(false)
-                progressBar.visibility = View.GONE
-                showStatus("Blocked: the page presented an invalid SSL certificate.")
-            }
-        }
 
         val backButton = Button(ctx).apply {
             text = "Back"
-            setOnClickListener {
-                if (web.canGoBack()) web.goBack() else showStatus("No earlier page in history.")
-            }
+            setOnClickListener { onBackClicked() }
         }
         val reloadButton = Button(ctx).apply {
             text = "Reload"
-            setOnClickListener { web.reload() }
+            setOnClickListener { onReloadClicked() }
         }
         val closeButton = Button(ctx).apply {
             text = "Close"
             setOnClickListener { dismissAllowingStateLoss() }
         }
+        importButton.setOnClickListener { onImportClicked() }
 
         val historyRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -567,25 +461,531 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
         container.addView(titleText)
         container.addView(urlText)
         container.addView(progressBar)
-        container.addView(web)
+        container.addView(webSlot)
         container.addView(historyRow)
         container.addView(importRow)
         container.addView(statusText)
 
-        val restoredUrl = savedInstanceState?.getString(STATE_CURRENT_URL)
-        val initialUrl = when {
-            CrestImportedPages.isAllowedUrl(restoredUrl) -> restoredUrl!!
-            CrestImportedPages.isAllowedUrl(lastVisitedUrl) -> lastVisitedUrl!!
-            else -> ImportedPagesStore.SITE_HOME_URL
-        }
-        progressBar.progress = 0
-        progressBar.visibility = View.VISIBLE
-        web.loadUrl(initialUrl)
+        // The state is shown immediately; the WebView itself is acquired after the dialog
+        // is attached and drawn, so opening never waits on WebView construction/navigation.
+        showStatus(CrestBrowserStatus.line(currentTiming().state, currentTiming().elapsedLoadingMs()))
+        startTicker()
 
-        return AlertDialog.Builder(ctx)
+        val restoredUrl = savedInstanceState?.getString(STATE_CURRENT_URL)
+        val dialog = AlertDialog.Builder(ctx)
             .setView(container)
-            .setOnDismissListener { cleanupWebView() }
+            .setOnDismissListener { cleanupForReuse() }
             .create()
+        // Give the dialog window a chance to draw its "Initializing browser" state before
+        // constructing the WebView, then initialize lazily on the main thread.
+        container.postDelayed({
+            if (dialog.isShowing && webView == null && attachedActivity != null) {
+                initializeWebView(restoredUrl)
+            }
+        }, INITIAL_RENDER_DELAY_MS)
+        return dialog
+    }
+
+    private fun currentTiming(): CrestWebViewTiming = timing ?: CrestWebViewTiming().also { timing = it }
+
+    private fun setImportEnabled(enabled: Boolean) {
+        if (!::importButton.isInitialized) return
+        importButton.isEnabled = enabled
+        importButton.alpha = if (enabled) 1f else 0.5f
+    }
+
+    private fun showStatus(message: String) {
+        if (::statusText.isInitialized) statusText.text = message
+    }
+
+    private fun refreshStateStatus(detail: String? = loadingDetail) {
+        showStatus(CrestBrowserStatus.line(currentTiming().state, currentTiming().elapsedLoadingMs(), detail))
+    }
+
+    private fun logTiming(label: String) {
+        val diagnostics = currentTiming().diagnostics()
+        lastTimingDiagnostics = diagnostics
+        try {
+            Log.i("CrestWebView", "$label | $diagnostics")
+        } catch (_: Throwable) {
+            // Logging is best-effort only; diagnostics remain available statically.
+        }
+    }
+
+    private fun startTicker() {
+        stopTicker()
+        val newTicker = LoadingTicker(500L) {
+            if (dialog?.isShowing != true) return@LoadingTicker
+            if (webView == null || navigationInProgress) refreshStateStatus()
+        }
+        ticker = newTicker
+        newTicker.start()
+    }
+
+    private fun stopTicker() {
+        ticker?.cancel()
+        ticker = null
+    }
+
+    private fun cancelProbeWait() {
+        probeWaiter?.cancel()
+        probeWaiter = null
+        importRunId++
+    }
+
+    private fun allowNavigation(rawUrl: String?): Boolean {
+        if (CrestImportedPages.isAllowedUrl(rawUrl)) return true
+        showStatus("Blocked navigation: only https://uncutmaza.cc pages are allowed in this browser.")
+        return false
+    }
+
+    private fun chooseInitialUrl(restoredUrl: String?): String = when {
+        CrestImportedPages.isAllowedUrl(restoredUrl) -> restoredUrl!!
+        CrestImportedPages.isAllowedUrl(lastVisitedUrl) -> lastVisitedUrl!!
+        else -> ImportedPagesStore.SITE_HOME_URL
+    }
+
+    private fun initializeWebView(restoredUrl: String?) {
+        val activity = attachedActivity ?: return
+        if (webView != null || activity.isFinishing || activity.isDestroyed) return
+        val acquired = CrestWebsiteWebViewManager.obtain(activity)
+        if (acquired == null) {
+            currentTiming().markFailed()
+            stopTicker()
+            showStatus(CrestBrowserStatus.line(CrestBrowserState.FAILED, currentTiming().elapsedLoadingMs(), "The screen is closing."))
+            logTiming("webview unavailable")
+            return
+        }
+        val web = acquired.webView
+        webView = web
+        currentTiming().markInitialized(acquired.initDurationMs)
+        (web.parent as? ViewGroup)?.removeView(web)
+        webSlot.removeAllViews()
+        webSlot.addView(
+            web,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        attachClients(web)
+
+        if (acquired.created) {
+            beginLoading(web, chooseInitialUrl(restoredUrl))
+            logTiming("webview initialized")
+        } else {
+            CrestWebsiteWebViewManager.restoreScroll(activity, web)
+            val currentUrl = web.url
+            val needsLoad = CrestWebViewReuse.shouldLoadUrl(
+                reusedInstance = true,
+                currentUrl = currentUrl,
+                isAllowedUrl = CrestImportedPages::isAllowedUrl
+            )
+            if (needsLoad) {
+                // Reused instance has no allowed page (e.g. after a failed load): load once.
+                beginLoading(web, chooseInitialUrl(restoredUrl))
+                logTiming("webview reused without page")
+            } else {
+                bindExistingPage(web, currentUrl)
+                logTiming("webview reused without reload")
+            }
+        }
+    }
+
+    private fun bindExistingPage(web: WebView, currentUrl: String?) {
+        val progress = web.progress
+        lastProgress = progress
+        titleText.text = web.title?.trim().orEmpty().ifEmpty { "UncutMaza" }
+        urlText.text = CrestAccessDiagnostics.redactSecrets(currentUrl.orEmpty())
+        val canImport = CrestWebViewReuse.canImportExistingPage(
+            currentUrl = currentUrl,
+            progress = progress,
+            navigationFailed = navigationFailed,
+            isAllowedUrl = CrestImportedPages::isAllowedUrl
+        )
+        if (canImport) {
+            navigationInProgress = false
+            contentCommitted = true
+            progressBar.visibility = View.GONE
+            currentTiming().markRestoredPageReady()
+            stopTicker()
+            setImportEnabled(true)
+            showStatus(
+                CrestBrowserStatus.line(
+                    CrestBrowserState.READY,
+                    null,
+                    "Open page kept — press Import Current Page to import this exact URL."
+                )
+            )
+        } else {
+            // A load was still in progress when the dialog was dismissed; keep the same
+            // WebView and let reattached callbacks finish it without reloading.
+            navigationInProgress = true
+            contentCommitted = false
+            progressBar.progress = progress.coerceAtLeast(1)
+            progressBar.visibility = View.VISIBLE
+            currentTiming().markRendering()
+            loadingDetail = "Resuming existing page"
+            refreshStateStatus()
+            setImportEnabled(false)
+            startTicker()
+        }
+    }
+
+    private fun prepareNavigationUi(url: String?) {
+        cancelProbeWait()
+        navigationInProgress = true
+        navigationFailed = false
+        contentCommitted = false
+        lastProgress = 0
+        loadingDetail = null
+        setImportEnabled(false)
+        if (::progressBar.isInitialized) {
+            progressBar.progress = 0
+            progressBar.visibility = View.VISIBLE
+        }
+        if (url != null && ::urlText.isInitialized) {
+            urlText.text = CrestAccessDiagnostics.redactSecrets(url)
+        }
+        refreshStateStatus()
+        startTicker()
+    }
+
+    private fun beginLoading(web: WebView, url: String) {
+        currentTiming().markNavigationStarted()
+        prepareNavigationUi(url)
+        web.loadUrl(url)
+    }
+
+    private fun onBackClicked() {
+        val web = webView
+        if (web == null) {
+            showStatus("Initializing browser…")
+            return
+        }
+        if (web.canGoBack()) web.goBack() else showStatus("No earlier page in history.")
+    }
+
+    private fun onReloadClicked() {
+        val web = webView
+        if (web == null) {
+            showStatus("Initializing browser…")
+            return
+        }
+        // Explicit Reload is the only user action that forces a reload of a usable page.
+        currentTiming().markNavigationStarted()
+        prepareNavigationUi(web.url)
+        web.reload()
+    }
+
+    private fun onImportClicked() {
+        val ctx = requireContext()
+        val web = webView
+        if (web == null) {
+            showStatus("Initializing browser…")
+            return
+        }
+        if (navigationFailed) {
+            showStatus("Import failed: the page did not load successfully. Reload it, then try again.")
+            return
+        }
+        if (navigationInProgress && !contentCommitted) {
+            showStatus("The page is still loading. Wait for the page to become visible, then try importing again.")
+            return
+        }
+        val currentUrl = web.url
+        if (!CrestImportedPages.isAllowedUrl(currentUrl)) {
+            showStatus("Import failed: the current page is not an UncutMaza HTTPS page.")
+            return
+        }
+
+        cancelProbeWait()
+        setImportEnabled(false)
+        showStatus("Checking that the page has finished rendering…")
+        val runId = importRunId
+        val waiter = ImportProbeWaiter(
+            webView = web,
+            onReady = { probe ->
+                if (runId == importRunId && dialog?.isShowing == true) {
+                    currentTiming().markImportReady()
+                    saveProbeAndReport(probe)
+                }
+            },
+            onInvalidUrl = {
+                if (runId == importRunId && dialog?.isShowing == true) {
+                    setImportEnabled(true)
+                    showStatus("Import failed: the current page is not an UncutMaza HTTPS page.")
+                }
+            },
+            onUnfinished = { probe ->
+                if (runId == importRunId && dialog?.isShowing == true) {
+                    setImportEnabled(true)
+                    if (probe == null) {
+                        showStatus(
+                            "Import failed: the rendered page could not be read (JavaScript " +
+                                "returned no result). Please try again."
+                        )
+                    } else {
+                        showStatus(CrestImportReadiness.RENDERING_MESSAGE)
+                        Toast.makeText(
+                            ctx.applicationContext,
+                            "Page not ready",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            },
+            onImportReadiness = {
+                if (runId == importRunId) currentTiming().markImportReady()
+            },
+            onHtmlImportDuration = { durationMs ->
+                if (runId == importRunId) currentTiming().markHtmlImportDuration(durationMs)
+            }
+        )
+        probeWaiter = waiter
+        waiter.start()
+    }
+
+    private fun saveProbeAndReport(probe: WebViewPageProbe) {
+        if (dialog?.isShowing != true) return
+        val ctx = requireContext()
+        setImportEnabled(true)
+        val currentUrl = probe.url
+        if (!CrestImportedPages.isAllowedUrl(currentUrl)) {
+            showStatus("Import failed: the current page is not an UncutMaza HTTPS page.")
+            return
+        }
+        when (val outcome = CrestImportedPages.save(currentUrl, probe.html)) {
+            is ImportSaveResult.Success -> {
+                val snapshot = outcome.snapshot
+                val type = snapshot.pageType?.displayName ?: "Unidentified page"
+                val pageTitle = snapshot.title.ifBlank { "(untitled)" }
+                val safeUrl = CrestAccessDiagnostics.redactSecrets(snapshot.url)
+                val headline = when {
+                    snapshot.url == ImportedPagesStore.SITE_HOME_URL ->
+                        "Homepage imported successfully — ${snapshot.cardCount} video cards detected."
+                    snapshot.pageType == ImportedPageType.SEARCH ->
+                        "Search results imported successfully — ${snapshot.cardCount} video cards detected."
+                    snapshot.pageType == ImportedPageType.LISTING ->
+                        "Listing page imported successfully — ${snapshot.cardCount} video cards detected."
+                    snapshot.pageType == ImportedPageType.DETAIL ->
+                        "Detail page imported successfully."
+                    else -> "Page imported successfully."
+                }
+                showStatus(
+                    "$headline\n" +
+                        "Page type: $type\n" +
+                        "Page title: $pageTitle\n" +
+                        "Video cards: ${snapshot.cardCount}\n" +
+                        "HTML size: ${snapshot.html.length} chars\n" +
+                        "Canonical URL: $safeUrl\n" +
+                        "Imported at: ${ImportedPagesStore.formatTimestamp(snapshot.importedAtMillis)}"
+                )
+                onSnapshotChanged?.invoke()
+                Toast.makeText(ctx.applicationContext, "Page imported", Toast.LENGTH_SHORT).show()
+            }
+
+            is ImportSaveResult.Rejected -> {
+                showStatus("Import failed: ${outcome.message}")
+                Toast.makeText(ctx.applicationContext, "Import failed", Toast.LENGTH_SHORT).show()
+            }
+        }
+        logTiming("import finished")
+    }
+
+    private fun attachClients(web: WebView) {
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onReceivedTitle(view: WebView?, title: String?) {
+                if (view != null && view !== webView) return
+                titleText.text = title?.trim().orEmpty().ifEmpty { "UncutMaza" }
+            }
+
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (view != null && view !== webView) return
+                lastProgress = newProgress
+                progressBar.progress = newProgress
+                if (navigationInProgress) {
+                    if (!contentCommitted && newProgress in 1..99) {
+                        currentTiming().markRendering()
+                        loadingDetail = "Loading $newProgress%"
+                    }
+                    if (contentCommitted || newProgress >= 100) {
+                        progressBar.visibility = View.GONE
+                    } else {
+                        progressBar.visibility = View.VISIBLE
+                    }
+                    refreshStateStatus()
+                } else if (newProgress >= 100) {
+                    progressBar.visibility = View.GONE
+                }
+            }
+        }
+
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                return !allowNavigation(request?.url?.toString())
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                return !allowNavigation(url)
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                if (view != null && view !== webView) return
+                val state = currentTiming().state
+                if (state == CrestBrowserState.READY ||
+                    state == CrestBrowserState.VISIBLE ||
+                    state == CrestBrowserState.FAILED
+                ) {
+                    currentTiming().markNavigationStarted()
+                }
+                prepareNavigationUi(url)
+            }
+
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                if (view != null && view !== webView) return
+                contentCommitted = true
+                loadingDetail = "You can scroll and interact while remaining resources load."
+                currentTiming().markFirstVisible()
+                progressBar.visibility = View.GONE
+                val effectiveUrl = url ?: view?.url
+                if (!navigationFailed && CrestImportedPages.isAllowedUrl(effectiveUrl)) {
+                    // Structural import can proceed from the visible DOM without waiting
+                    // for every image/ad/script to finish loading.
+                    setImportEnabled(true)
+                }
+                refreshStateStatus()
+                logTiming("first visible content")
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                if (view != null && view !== webView) return
+                progressBar.visibility = View.GONE
+                navigationInProgress = false
+                if (!CrestImportedPages.isAllowedUrl(url)) {
+                    cancelProbeWait()
+                    setImportEnabled(false)
+                    currentTiming().markFailed()
+                    stopTicker()
+                    showStatus("Blocked navigation: only https://uncutmaza.cc pages are allowed in this browser.")
+                    logTiming("blocked navigation")
+                    return
+                }
+                val safeTitle = view?.title?.trim().orEmpty()
+                titleText.text = safeTitle.ifEmpty { "UncutMaza" }
+                urlText.text = CrestAccessDiagnostics.redactSecrets(url.orEmpty())
+                if (navigationFailed) {
+                    cancelProbeWait()
+                    setImportEnabled(false)
+                    stopTicker()
+                    showStatus(
+                        CrestBrowserStatus.line(
+                            CrestBrowserState.FAILED,
+                            currentTiming().elapsedLoadingMs(),
+                            "Page failed to load. Reload it, then try importing again."
+                        )
+                    )
+                    logTiming("page finished after error")
+                    return
+                }
+                if (probeWaiter == null) setImportEnabled(true)
+                if (CrestImportedPages.isAllowedUrl(url)) {
+                    // Remember the last page the user actually visited so reopening in a
+                    // new Activity resumes there instead of reloading the homepage.
+                    lastVisitedUrl = url
+                }
+                currentTiming().markPageFinished()
+                stopTicker()
+                loadingDetail = null
+                showStatus(
+                    CrestBrowserStatus.line(
+                        CrestBrowserState.READY,
+                        currentTiming().elapsedLoadingMs(),
+                        "Press Import Current Page to import this exact URL into Crest."
+                    )
+                )
+                logTiming("main frame complete")
+            }
+
+            private fun handleMainFrameError(description: String?) {
+                navigationInProgress = false
+                navigationFailed = true
+                cancelProbeWait()
+                setImportEnabled(false)
+                progressBar.visibility = View.GONE
+                currentTiming().markFailed()
+                stopTicker()
+                logTiming("main frame error")
+                val safe = CrestAccessDiagnostics.redactSecrets(description)
+                val detail = safe.ifBlank { "The page could not be loaded." }
+                showStatus(
+                    CrestBrowserStatus.line(
+                        CrestBrowserState.FAILED,
+                        currentTiming().elapsedLoadingMs(),
+                        detail
+                    )
+                )
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                if (request?.isForMainFrame == true) {
+                    handleMainFrameError(error?.description?.toString())
+                }
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onReceivedError(view: WebView?, errorCode: Int, description: String?, failingUrl: String?) {
+                handleMainFrameError(description)
+            }
+
+            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                // Never proceed past certificate errors.
+                handler?.cancel()
+                navigationInProgress = false
+                navigationFailed = true
+                cancelProbeWait()
+                setImportEnabled(false)
+                progressBar.visibility = View.GONE
+                currentTiming().markFailed()
+                stopTicker()
+                showStatus(
+                    CrestBrowserStatus.line(
+                        CrestBrowserState.FAILED,
+                        currentTiming().elapsedLoadingMs(),
+                        "Blocked: the page presented an invalid SSL certificate."
+                    )
+                )
+                logTiming("ssl error")
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                val target = view ?: return true
+                val activity = attachedActivity
+                if (activity != null) CrestWebsiteWebViewManager.invalidate(activity, target)
+                if (webView === target) webView = null
+                navigationInProgress = false
+                navigationFailed = true
+                cancelProbeWait()
+                setImportEnabled(false)
+                progressBar.visibility = View.GONE
+                currentTiming().markFailed()
+                stopTicker()
+                showStatus(
+                    CrestBrowserStatus.line(
+                        CrestBrowserState.FAILED,
+                        currentTiming().elapsedLoadingMs(),
+                        "The page renderer stopped. Close and reopen the browser."
+                    )
+                )
+                logTiming("render process gone")
+                return true
+            }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -597,114 +997,50 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
     }
 
     override fun onDismiss(dialog: DialogInterface) {
-        cleanupWebView()
+        cleanupForReuse()
         onDialogDismissed?.invoke()
         super.onDismiss(dialog)
     }
 
     override fun onDestroyView() {
-        cleanupWebView()
+        cleanupForReuse()
         super.onDestroyView()
     }
 
-    private fun cleanupWebView() {
-        probeWaiter?.cancel()
-        probeWaiter = null
-        val view = webView ?: return
-        webView = null
-        try {
-            view.stopLoading()
-            view.webChromeClient = null
-            view.webViewClient = WebViewClient()
-            (view.parent as? ViewGroup)?.removeView(view)
-            view.removeAllViews()
-            view.destroy()
-        } catch (_: Throwable) {
-            // Best-effort cleanup; nothing else to release.
-        }
-    }
-
     /**
-     * Polls the structured probe script on the main thread until the page is ready,
-     * the URL becomes invalid, or [maxWaitMs] elapses. Every callback is ignored after
-     * [cancel], so dismissed dialogs and stale imports never touch the store.
+     * Dismissal detaches the WebView but keeps it alive for the same Activity so reopening
+     * preserves URL, history, and scroll position without reloading. On Activity destruction
+     * the manager safely destroys it at the lifecycle boundary.
      */
-    private class ProbeWaiter(
-        private val webView: WebView,
-        private val onReady: (WebViewPageProbe) -> Unit,
-        private val onInvalidUrl: (WebViewPageProbe) -> Unit,
-        private val onUnfinished: (WebViewPageProbe?) -> Unit,
-        private val maxWaitMs: Long = CrestImportReadiness.MAX_RENDER_WAIT_MS,
-        private val pollIntervalMs: Long = CrestImportReadiness.POLL_INTERVAL_MS,
-        private val clock: () -> Long = { SystemClock.uptimeMillis() }
-    ) {
-        private val handler = Handler(Looper.getMainLooper())
-        private var stopped = false
-        private var deadline = 0L
-        private var latest: WebViewPageProbe? = null
-
-        fun start() {
-            stopped = false
-            latest = null
-            deadline = clock() + maxWaitMs
-            scheduleNext(0L)
-        }
-
-        private fun scheduleNext(delayMs: Long) {
-            if (stopped) return
-            handler.postDelayed({
-                if (stopped) return@postDelayed
-                try {
-                    webView.evaluateJavascript(
-                        CrestImportReadiness.PROBE_SCRIPT,
-                        ValueCallback { raw ->
-                            if (stopped) return@ValueCallback
-                            val probe = CrestJavascriptResult.decodeProbe(raw)
-                            latest = probe
-                            when (CrestImportReadiness.check(probe)) {
-                                CrestImportReadiness.Readiness.READY -> {
-                                    stopped = true
-                                    probe?.let(onReady)
-                                }
-                                CrestImportReadiness.Readiness.INVALID_URL -> {
-                                    stopped = true
-                                    probe?.let(onInvalidUrl)
-                                }
-                                CrestImportReadiness.Readiness.WAIT -> {
-                                    if (clock() >= deadline) {
-                                        stopped = true
-                                        onUnfinished(probe)
-                                    } else {
-                                        scheduleNext(pollIntervalMs)
-                                    }
-                                }
-                            }
-                        }
-                    )
-                } catch (_: Throwable) {
-                    if (clock() >= deadline) {
-                        stopped = true
-                        onUnfinished(latest)
-                    } else {
-                        scheduleNext(pollIntervalMs)
-                    }
-                }
-            }, delayMs)
-        }
-
-        fun cancel() {
-            stopped = true
-            handler.removeCallbacksAndMessages(null)
+    private fun cleanupForReuse() {
+        cancelProbeWait()
+        stopTicker()
+        val web = webView
+        val act = attachedActivity
+        webView = null
+        attachedActivity = null
+        if (web != null && act != null) {
+            if (act.isFinishing || act.isDestroyed) {
+                CrestWebsiteWebViewManager.releaseActivity(act, destroy = true)
+            } else {
+                CrestWebsiteWebViewManager.detachForReuse(act, web)
+            }
         }
     }
 
     companion object {
         const val TAG = "CrestWebsiteWebViewDialog"
         private const val STATE_CURRENT_URL = "crest_website_current_url"
+        private const val INITIAL_RENDER_DELAY_MS = 32L
 
-        /** Last allowed page visited in this process, reused when reopening the browser. */
+        /** Last allowed page visited in this process, reused when reopening in a new Activity. */
         @Volatile
         private var lastVisitedUrl: String? = null
+
+        /** Most recent sanitized timing diagnostics (labels and milliseconds only). */
+        @Volatile
+        var lastTimingDiagnostics: String? = null
+            private set
 
         /**
          * Points the currently shown browser (if any) at fresh callbacks so a recreated
@@ -719,3 +1055,130 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
         }
     }
 }
+
+/**
+ * Main-thread ticker that refreshes the elapsed loading time without blocking interaction.
+ */
+private class LoadingTicker(
+    private val intervalMs: Long,
+    private val onTick: () -> Unit
+) {
+    private val handler = Handler(Looper.getMainLooper())
+    private var running = false
+    private val runnable = object : Runnable {
+        override fun run() {
+            if (!running) return
+            onTick()
+            if (running) handler.postDelayed(this, intervalMs)
+        }
+    }
+
+    fun start() {
+        cancel()
+        running = true
+        handler.postDelayed(runnable, intervalMs)
+    }
+
+    fun cancel() {
+        running = false
+        handler.removeCallbacks(runnable)
+    }
+}
+
+/**
+ * On-demand import readiness probe. Polls the lightweight [CrestImportReadiness.READINESS_SCRIPT]
+ * (no HTML serialization) on the main thread until structural content is ready, the URL
+ * becomes invalid, or the short bounded wait elapses. The full [CrestImportReadiness.PROBE_SCRIPT]
+ * is evaluated at most once per Import click to obtain `outerHTML`.
+ */
+private class ImportProbeWaiter(
+    private val webView: WebView,
+    private val onReady: (WebViewPageProbe) -> Unit,
+    private val onInvalidUrl: () -> Unit,
+    private val onUnfinished: (WebViewPageProbe?) -> Unit,
+    private val onImportReadiness: () -> Unit,
+    private val onHtmlImportDuration: (Long) -> Unit,
+    private val maxWaitMs: Long = CrestImportReadiness.MAX_RENDER_WAIT_MS,
+    private val pollIntervalMs: Long = CrestImportReadiness.POLL_INTERVAL_MS,
+    private val clock: () -> Long = { SystemClock.elapsedRealtime() }
+) {
+    private val handler = Handler(Looper.getMainLooper())
+    private var stopped = false
+    private var serializeStarted = false
+    private var deadline = 0L
+
+    fun start() {
+        stopped = false
+        serializeStarted = false
+        deadline = clock() + maxWaitMs
+        lightProbe()
+    }
+
+    private fun scheduleNext() {
+        if (stopped || serializeStarted) return
+        handler.postDelayed({
+            if (!stopped && !serializeStarted) lightProbe()
+        }, pollIntervalMs)
+    }
+
+    private fun lightProbe() {
+        if (stopped || serializeStarted) return
+        try {
+            webView.evaluateJavascript(
+                CrestImportReadiness.READINESS_SCRIPT,
+                ValueCallback { raw ->
+                    if (stopped || serializeStarted) return@ValueCallback
+                    val snapshot = CrestJavascriptResult.decodeReadiness(raw)
+                    when (CrestImportReadiness.checkLightweight(snapshot)) {
+                        CrestImportReadiness.Readiness.INVALID_URL -> {
+                            stopped = true
+                            onInvalidUrl()
+                        }
+                        CrestImportReadiness.Readiness.READY -> {
+                            onImportReadiness()
+                            serializeOnce()
+                        }
+                        CrestImportReadiness.Readiness.WAIT -> {
+                            if (clock() >= deadline) serializeOnce() else scheduleNext()
+                        }
+                    }
+                }
+            )
+        } catch (_: Throwable) {
+            if (clock() >= deadline) serializeOnce() else scheduleNext()
+        }
+    }
+
+    private fun serializeOnce() {
+        if (stopped || serializeStarted) return
+        serializeStarted = true
+        val started = clock()
+        try {
+            webView.evaluateJavascript(
+                CrestImportReadiness.PROBE_SCRIPT,
+                ValueCallback { raw ->
+                    if (stopped) return@ValueCallback
+                    stopped = true
+                    onHtmlImportDuration(clock() - started)
+                    val probe = CrestJavascriptResult.decodeProbe(raw)
+                    when {
+                        probe == null -> onUnfinished(null)
+                        CrestImportReadiness.isReadyForImportIncludingEarly(probe) -> onReady(probe)
+                        CrestImportReadiness.shouldAttemptSaveAfterTimeout(probe) -> onReady(probe)
+                        else -> onUnfinished(probe)
+                    }
+                }
+            )
+        } catch (_: Throwable) {
+            stopped = true
+            onHtmlImportDuration(clock() - started)
+            onUnfinished(null)
+        }
+    }
+
+    fun cancel() {
+        stopped = true
+        handler.removeCallbacksAndMessages(null)
+    }
+}
+
