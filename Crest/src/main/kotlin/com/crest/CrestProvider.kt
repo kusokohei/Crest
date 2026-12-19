@@ -45,6 +45,13 @@ class CrestProvider(
         return when (val result = dataSource.fetchHomepage(page)) {
             is CrestSourceResult.Success -> {
                 CrestSettings.setLastStatus(result.diagnostic)
+                if (result.data.isEmpty()) {
+                    // Never present a successful but empty homepage; surface a diagnostic instead.
+                    throw ErrorLoadingException(
+                        "No video listing cards were found on the homepage. Open Crest Settings → " +
+                            "Website Browser, wait for the homepage to load, and press Import Current Page."
+                    )
+                }
                 newHomePageResponse(
                     name = request.name,
                     list = result.data.map { it.toSearchResponse() },

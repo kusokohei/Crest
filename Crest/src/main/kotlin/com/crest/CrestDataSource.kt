@@ -110,12 +110,34 @@ class HtmlCrestDataSource(
         val pageUrl = if (page <= 1) "${baseUrl.trimEnd('/')}/" else "${baseUrl.trimEnd('/')}/page/$page"
         findSnapshot(pageUrl)?.let { snapshot ->
             val items = CrestParser.parseListingHtml(snapshot.html, snapshot.url)
+            if (items.isEmpty()) {
+                return CrestSourceResult.Failure(
+                    DiagnosticResult(
+                        status = AccessStatus.PARSING_ERROR,
+                        message = "Parsing failed: the imported page snapshot contains no video listing cards (a[data-title]).",
+                        detail = "Re-import the page in Crest Settings → Website Browser after it has finished rendering.",
+                        url = CrestAccessDiagnostics.redactSecrets(snapshot.url)
+                    )
+                )
+            }
             return CrestSourceResult.Success(items, snapshotDiagnostic(snapshot))
         }
         return when (val result = network.fetchHtml(pageUrl)) {
             is CrestFetchResult.Success -> {
                 val items = CrestParser.parseListing(result.asDocument(baseUrl), baseUrl)
-                CrestSourceResult.Success(items, result.diagnostic)
+                if (items.isEmpty()) {
+                    CrestSourceResult.Failure(
+                        DiagnosticResult(
+                            status = AccessStatus.PARSING_ERROR,
+                            httpCode = result.response.statusCode,
+                            message = "No video listing cards (a[data-title]) were found on the homepage.",
+                            detail = "The fetched page did not contain the expected listing structure. Open Crest Settings → Website Browser, complete verification manually, wait for the homepage to load, and press Import Current Page.",
+                            url = CrestAccessDiagnostics.redactSecrets(pageUrl)
+                        )
+                    )
+                } else {
+                    CrestSourceResult.Success(items, result.diagnostic)
+                }
             }
 
             is CrestFetchResult.Failure -> CrestSourceResult.Failure(
@@ -135,6 +157,16 @@ class HtmlCrestDataSource(
 
         findSnapshot(searchUrl)?.let { snapshot ->
             val items = CrestParser.parseListingHtml(snapshot.html, snapshot.url)
+            if (items.isEmpty()) {
+                return CrestSourceResult.Failure(
+                    DiagnosticResult(
+                        status = AccessStatus.PARSING_ERROR,
+                        message = "Parsing failed: the imported search results snapshot contains no video listing cards (a[data-title]).",
+                        detail = "Re-import the search results page in Crest Settings → Website Browser after it has finished rendering.",
+                        url = CrestAccessDiagnostics.redactSecrets(snapshot.url)
+                    )
+                )
+            }
             return CrestSourceResult.Success(items, snapshotDiagnostic(snapshot, isSearchQuery = query))
         }
         return when (val result = network.fetchHtml(searchUrl, referer = "${baseUrl.trimEnd('/')}/")) {
@@ -244,11 +276,19 @@ class HtmlCrestDataSource(
         } else {
             ""
         }
+        val titlePart = snapshot.title.takeIf { it.isNotBlank() }?.let {
+            " Title: \"${CrestAccessDiagnostics.redactSecrets(it).take(120)}\"."
+        }.orEmpty()
+        val cardsPart = if (snapshot.pageType == ImportedPageType.DETAIL) {
+            ""
+        } else {
+            " Video cards: ${snapshot.cardCount}."
+        }
         return DiagnosticResult(
             status = AccessStatus.OK_HTML,
             message = "Loaded imported page snapshot ($type).",
             detail = "Source: user-imported WebView snapshot of $safeUrl imported at $importedAt " +
-                "(${snapshot.html.length} chars). No live HTTP request was made and no browser " +
+                "(${snapshot.html.length} chars).$titlePart$cardsPart No live HTTP request was made and no browser " +
                 "cookies or tokens were used.$note",
             url = safeUrl
         )

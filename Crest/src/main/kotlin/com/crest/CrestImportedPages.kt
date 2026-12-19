@@ -7,6 +7,7 @@ import java.io.File
 import java.net.URI
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
+import java.util.Base64
 import java.util.Date
 import java.util.Locale
 
@@ -28,7 +29,9 @@ data class ImportedPageSnapshot(
     val url: String,
     val html: String,
     val importedAtMillis: Long,
-    val pageType: ImportedPageType?
+    val pageType: ImportedPageType?,
+    val title: String = "",
+    val cardCount: Int = 0
 )
 
 /**
@@ -39,7 +42,9 @@ data class ImportedPageSummary(
     val url: String,
     val importedAtMillis: Long,
     val pageType: ImportedPageType?,
-    val htmlChars: Int
+    val htmlChars: Int,
+    val title: String = "",
+    val cardCount: Int = 0
 )
 
 sealed class ImportSaveResult {
@@ -123,9 +128,12 @@ class FileImportedPageStorage(private val directory: File) : ImportedPageStorage
  *
  * Policy:
  * - Only pages on the UncutMaza HTTPS site (`https://uncutmaza.cc`, with `www.` folded
- *   to the canonical apex host) are accepted.
- * - Empty HTML, non-HTML content, oversized pages, and unfinished Cloudflare
- *   verification pages are rejected.
+ *   to the canonical apex host) are accepted. The root URL is canonicalized to
+ *   `https://uncutmaza.cc/` and search query parameters (`?s=...`) are preserved.
+ * - Imports are validated by document structure and meaningful content: an empty
+ *   HTML skeleton (such as `<html><head></head><body></body></html>`), non-HTML
+ *   content, unsupported pages without `a[data-title]` cards or `h1.entry-title`,
+ *   oversized pages, and Cloudflare interstitial pages are rejected.
  * - At most [MAX_SNAPSHOTS] snapshots are kept (oldest evicted) and each snapshot
  *   expires after [EXPIRATION_MILLIS].
  * - Snapshots are matched strictly by canonical URL; an unrelated snapshot is never
@@ -135,6 +143,16 @@ class ImportedPagesStore(
     private val storage: ImportedPageStorage,
     private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
+    private sealed class ContentValidation {
+        data class Valid(
+            val pageType: ImportedPageType,
+            val title: String,
+            val cardCount: Int
+        ) : ContentValidation()
+
+        data class Invalid(val message: String) : ContentValidation()
+    }
+
     fun save(rawUrl: String?, rawHtml: String?): ImportSaveResult {
         val canonical = canonicalize(rawUrl)
             ?: return ImportSaveResult.Rejected(
@@ -157,56 +175,64 @@ class ImportedPagesStore(
             )
         }
 
-        val document = Jsoup.parse(html, canonical)
-        if (CrestParser.looksLikeChallengePage(document)) {
-            return ImportSaveResult.Rejected(
-                "This page still looks like a Cloudflare verification page. Complete " +
-                    "verification until the site page is visible, then press Import Current Page again."
-            )
+        return when (val validation = validateContent(canonical, html)) {
+            is ContentValidation.Invalid -> ImportSaveResult.Rejected(validation.message)
+            is ContentValidation.Valid -> {
+                val snapshot = ImportedPageSnapshot(
+                    url = canonical,
+                    html = html,
+                    importedAtMillis = clock(),
+                    pageType = validation.pageType,
+                    title = validation.title,
+                    cardCount = validation.cardCount
+                )
+                storage.write(keyFor(canonical), serialize(snapshot))
+                prune(clock())
+                ImportSaveResult.Success(snapshot)
+            }
         }
-
-        val snapshot = ImportedPageSnapshot(
-            url = canonical,
-            html = html,
-            importedAtMillis = clock(),
-            pageType = detectPageType(document, canonical)
-        )
-        storage.write(keyFor(canonical), serialize(snapshot))
-        prune(clock())
-        return ImportSaveResult.Success(snapshot)
     }
 
     /**
      * Returns the stored snapshot only when its canonical URL exactly matches the
-     * requested page. Expired or corrupt entries are removed and reported as missing.
+     * requested page and the stored HTML still passes import validation. Expired,
+     * corrupt, or invalid legacy entries (for example an empty document skeleton saved
+     * by an earlier version) are removed and reported as missing.
      */
     fun find(rawUrl: String?): ImportedPageSnapshot? {
         val canonical = canonicalize(rawUrl) ?: return null
         val key = keyFor(canonical)
         val raw = storage.read(key) ?: return null
         val snapshot = deserialize(raw)
-        if (snapshot == null || snapshot.url != canonical) {
+        if (snapshot == null || snapshot.url != canonical || isExpired(snapshot, clock())) {
             storage.delete(key)
             return null
         }
-        if (isExpired(snapshot, clock())) {
+        val validation = validateContent(canonical, snapshot.html)
+        if (validation !is ContentValidation.Valid) {
             storage.delete(key)
             return null
         }
-        return snapshot
+        return snapshot.copy(
+            pageType = validation.pageType,
+            title = validation.title,
+            cardCount = validation.cardCount
+        )
     }
 
     fun list(): List<ImportedPageSummary> {
-        prune(clock())
-        return storage.keys().mapNotNull { key ->
-            val snapshot = deserialize(storage.read(key)) ?: return@mapNotNull null
-            ImportedPageSummary(
-                url = snapshot.url,
-                importedAtMillis = snapshot.importedAtMillis,
-                pageType = snapshot.pageType,
-                htmlChars = snapshot.html.length
-            )
-        }.sortedByDescending { it.importedAtMillis }
+        return loadValidEntries(clock())
+            .map { (_, snapshot) ->
+                ImportedPageSummary(
+                    url = snapshot.url,
+                    importedAtMillis = snapshot.importedAtMillis,
+                    pageType = snapshot.pageType,
+                    htmlChars = snapshot.html.length,
+                    title = snapshot.title,
+                    cardCount = snapshot.cardCount
+                )
+            }
+            .sortedByDescending { it.importedAtMillis }
     }
 
     fun lastImported(): ImportedPageSummary? = list().firstOrNull()
@@ -216,6 +242,14 @@ class ImportedPagesStore(
     }
 
     private fun prune(now: Long) {
+        loadValidEntries(now)
+    }
+
+    /**
+     * Loads, validates, and prunes all stored snapshots. Returns only valid,
+     * unexpired entries within the retention count.
+     */
+    private fun loadValidEntries(now: Long): List<Pair<String, ImportedPageSnapshot>> {
         val entries = storage.keys().mapNotNull { key ->
             val snapshot = deserialize(storage.read(key))
             if (snapshot == null) {
@@ -229,15 +263,117 @@ class ImportedPagesStore(
         for ((key, snapshot) in entries) {
             if (isExpired(snapshot, now)) {
                 storage.delete(key)
-            } else {
-                valid.add(key to snapshot)
+                continue
             }
+            val validation = validateContent(snapshot.url, snapshot.html)
+            if (validation !is ContentValidation.Valid) {
+                storage.delete(key)
+                continue
+            }
+            valid.add(
+                key to snapshot.copy(
+                    pageType = validation.pageType,
+                    title = validation.title,
+                    cardCount = validation.cardCount
+                )
+            )
         }
         if (valid.size > MAX_SNAPSHOTS) {
             valid.sortedByDescending { it.second.importedAtMillis }
                 .drop(MAX_SNAPSHOTS)
                 .forEach { storage.delete(it.first) }
+            return valid.sortedByDescending { it.second.importedAtMillis }
+                .take(MAX_SNAPSHOTS)
         }
+        return valid
+    }
+
+    private fun validateContent(canonicalUrl: String, html: String): ContentValidation {
+        val document = Jsoup.parse(html, canonicalUrl)
+        if (CrestParser.looksLikeChallengePage(document)) {
+            return ContentValidation.Invalid(
+                "This page still looks like a Cloudflare verification page. Complete " +
+                    "verification until the site page is visible, then press Import Current Page again."
+            )
+        }
+
+        val cardElements = document.select("a[data-title]")
+        val detailTitle = document.selectFirst("h1.entry-title")
+            ?.text()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val videoCount = document.select("video").size
+        val bodyText = document.body().text().trim()
+        val hasAnyContent = cardElements.isNotEmpty() ||
+            detailTitle != null ||
+            videoCount > 0 ||
+            bodyText.isNotEmpty()
+
+        if (!hasAnyContent) {
+            return ContentValidation.Invalid(
+                "Import rejected: the captured page is an empty HTML document with no rendered " +
+                    "content. The page has not finished rendering. Wait for the website to load, " +
+                    "then try importing again."
+            )
+        }
+
+        val documentTitle = document.title().trim().take(300)
+        val parsedCards = if (cardElements.isNotEmpty()) {
+            CrestParser.parseListingHtml(html, canonicalUrl)
+        } else {
+            emptyList()
+        }
+
+        if (isSearchUrl(canonicalUrl)) {
+            if (parsedCards.isNotEmpty()) {
+                return ContentValidation.Valid(
+                    pageType = ImportedPageType.SEARCH,
+                    title = documentTitle.ifEmpty { "Search results" },
+                    cardCount = parsedCards.size
+                )
+            }
+            if (looksLikeNoResultsText(bodyText)) {
+                return ContentValidation.Invalid(
+                    "Import rejected: this search results page shows no results for the imported " +
+                        "query. Open a search with matching videos, wait for it to load, then try again."
+                )
+            }
+            if (cardElements.isNotEmpty()) {
+                return ContentValidation.Invalid(
+                    "Import rejected: this search page contains video cards (a[data-title]) but " +
+                        "none could be parsed (missing title or link). Wait for the results to finish loading and try again."
+                )
+            }
+            return ContentValidation.Invalid(
+                "Import rejected: this search page did not contain any video listing cards " +
+                    "(a[data-title]) or a recognizable no-results message. Wait for the results to load, then try again."
+            )
+        }
+
+        if (parsedCards.isNotEmpty()) {
+            return ContentValidation.Valid(
+                pageType = ImportedPageType.LISTING,
+                title = documentTitle.ifEmpty { "Listing page" },
+                cardCount = parsedCards.size
+            )
+        }
+        if (cardElements.isNotEmpty()) {
+            return ContentValidation.Invalid(
+                "Import rejected: video listing cards (a[data-title]) were found but none could be " +
+                    "parsed (missing title or link). Wait for the page to finish rendering and try again."
+            )
+        }
+        if (detailTitle != null) {
+            return ContentValidation.Valid(
+                pageType = ImportedPageType.DETAIL,
+                title = documentTitle.ifEmpty { detailTitle },
+                cardCount = 0
+            )
+        }
+        return ContentValidation.Invalid(
+            "Import rejected: no video listing cards (a[data-title]) or detail title " +
+                "(h1.entry-title) were found. This is not a supported UncutMaza listing, search results, or detail page."
+        )
     }
 
     private fun isExpired(snapshot: ImportedPageSnapshot, now: Long): Boolean {
@@ -245,35 +381,57 @@ class ImportedPagesStore(
     }
 
     private fun serialize(snapshot: ImportedPageSnapshot): String {
+        val titleBytes = snapshot.title.toByteArray(Charsets.UTF_8)
+        val encodedTitle = Base64.getEncoder().encodeToString(titleBytes)
         return buildString {
+            append(FORMAT_HEADER).append('\n')
             append(snapshot.url).append('\n')
             append(snapshot.importedAtMillis).append('\n')
             append(snapshot.pageType?.name.orEmpty()).append('\n')
+            append(snapshot.cardCount).append('\n')
+            append(encodedTitle).append('\n')
             append(snapshot.html)
         }
     }
 
+    private fun splitHeader(raw: String, lineCount: Int): Pair<List<String>, String>? {
+        var index = 0
+        val lines = mutableListOf<String>()
+        repeat(lineCount) {
+            val newline = raw.indexOf('\n', index)
+            if (newline < 0) return null
+            lines.add(raw.substring(index, newline))
+            index = newline + 1
+        }
+        return lines to raw.substring(index)
+    }
+
     private fun deserialize(raw: String?): ImportedPageSnapshot? {
         if (raw == null) return null
-        val first = raw.indexOf('\n')
-        if (first < 0) return null
-        val second = raw.indexOf('\n', first + 1)
-        if (second < 0) return null
-        val third = raw.indexOf('\n', second + 1)
-        if (third < 0) return null
-
-        val url = raw.substring(0, first)
-        val importedAt = raw.substring(first + 1, second).toLongOrNull() ?: return null
-        val typeName = raw.substring(second + 1, third)
-        val pageType = if (typeName.isBlank()) {
-            null
+        return if (raw.startsWith("$FORMAT_HEADER\n")) {
+            val (lines, html) = splitHeader(raw, 6) ?: return null
+            val url = lines[1]
+            val importedAt = lines[2].toLongOrNull() ?: return null
+            val pageType = parsePageType(lines[3])
+            val cardCount = lines[4].toIntOrNull()?.coerceAtLeast(0) ?: return null
+            val title = try {
+                String(Base64.getDecoder().decode(lines[5]), Charsets.UTF_8)
+            } catch (_: Exception) {
+                return null
+            }
+            if (url.isBlank() || html.isBlank()) return null
+            if (canonicalize(url) != url) return null
+            ImportedPageSnapshot(url, html, importedAt, pageType, title, cardCount)
         } else {
-            ImportedPageType.values().firstOrNull { it.name == typeName }
+            // Legacy v4.1 format: url, timestamp, pageType, html. Re-validated by callers,
+            // so old invalid entries (such as the 39-char empty document) are discarded.
+            val (lines, html) = splitHeader(raw, 3) ?: return null
+            val url = lines[0]
+            val importedAt = lines[1].toLongOrNull() ?: return null
+            if (url.isBlank() || html.isBlank()) return null
+            if (canonicalize(url) != url) return null
+            ImportedPageSnapshot(url, html, importedAt, parsePageType(lines[2]), "", 0)
         }
-        val html = raw.substring(third + 1)
-        if (url.isBlank() || html.isBlank()) return null
-        if (canonicalize(url) != url) return null
-        return ImportedPageSnapshot(url, html, importedAt, pageType)
     }
 
     companion object {
@@ -282,15 +440,38 @@ class ImportedPagesStore(
         const val MAX_SNAPSHOTS = 8
         const val MAX_HTML_CHARS = 1_500_000
         const val EXPIRATION_MILLIS = 24L * 60L * 60L * 1000L
+        private const val FORMAT_HEADER = "CREST2"
 
         private val ALLOWED_HOSTS = setOf(CANONICAL_HOST, "www.$CANONICAL_HOST")
         private const val EMPTY_HTML_MESSAGE =
             "The rendered page HTML was empty. Wait for the page to finish loading and try again."
 
+        private val NO_RESULTS_PATTERNS = listOf(
+            "no results",
+            "nothing found",
+            "nothing matched",
+            "no posts found",
+            "no matches",
+            "couldn't find",
+            "could not find",
+            "did not find",
+            "not found any",
+            "no videos found",
+            "no video found",
+            "no content found",
+            "try another search",
+            "try a different search",
+            "try different keywords",
+            "0 results",
+            "zero results",
+            "search returned no"
+        )
+
         /**
          * Accepts only HTTPS pages on the UncutMaza site and returns a canonical URL
          * (lowercase scheme/host, `www.` folded to apex, default port removed, fragment
-         * dropped, trailing slash removed except for root). Returns null for any other
+         * dropped, root normalized to `/`, trailing slash removed on other paths).
+         * Query parameters (including `?s=...`) are preserved. Returns null for any other
          * scheme, host, port, embedded user-info, or malformed/control-character input.
          */
         fun canonicalize(rawUrl: String?): String? {
@@ -325,37 +506,67 @@ class ImportedPagesStore(
 
         fun isAllowedUrl(rawUrl: String?): Boolean = canonicalize(rawUrl) != null
 
+        /** True when the canonical URL has a non-empty `s` search query parameter. */
+        fun isSearchUrl(rawUrl: String?): Boolean {
+            val canonical = canonicalize(rawUrl) ?: return false
+            val rawQuery = try {
+                URI(canonical).rawQuery
+            } catch (_: Exception) {
+                null
+            } ?: return false
+            return rawQuery.split('&').any { segment ->
+                segment.contains('=') && segment.substringBefore('=') == "s"
+            }
+        }
+
+        /**
+         * Recognizes common WordPress "no results" search messages in rendered page text.
+         */
+        fun looksLikeNoResultsText(text: String?): Boolean {
+            val normalized = text
+                ?.lowercase(Locale.US)
+                ?.replace(Regex("\\s+"), " ")
+                ?.trim()
+                .orEmpty()
+            if (normalized.isEmpty()) return false
+            return NO_RESULTS_PATTERNS.any { normalized.contains(it) }
+        }
+
+        /**
+         * True when the HTML has no rendered content at all (blank, the 39-character
+         * empty document skeleton, or a document with an empty body and no listing/detail
+         * markers). Used by the WebView readiness wait and as a store rejection guard.
+         */
+        fun isEmptyDocumentSkeleton(html: String?): Boolean {
+            val text = html?.trim().orEmpty()
+            if (text.isEmpty()) return true
+            val document = try {
+                Jsoup.parse(text)
+            } catch (_: Exception) {
+                return true
+            }
+            return document.select("a[data-title]").isEmpty() &&
+                document.selectFirst("h1.entry-title")?.text()?.trim().isNullOrEmpty() &&
+                document.select("video").isEmpty() &&
+                document.body().text().trim().isEmpty()
+        }
+
         fun formatTimestamp(millis: Long): String {
             return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(millis))
+        }
+
+        private fun parsePageType(name: String): ImportedPageType? {
+            return if (name.isBlank()) {
+                null
+            } else {
+                ImportedPageType.values().firstOrNull { it.name == name }
+            }
         }
 
         private fun keyFor(canonicalUrl: String): String {
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest(canonicalUrl.toByteArray(Charsets.UTF_8))
             return digest.joinToString("") { "%02x".format(it) }
-        }
-
-        private fun detectPageType(document: Document, canonicalUrl: String): ImportedPageType? {
-            val isSearch = try {
-                URI(canonicalUrl).rawQuery
-                    ?.split('&')
-                    ?.any { it.substringBefore('=') == "s" } == true
-            } catch (_: Exception) {
-                false
-            }
-            val hasCards = document.selectFirst("a[data-title]") != null
-            val hasDetailTitle = document
-                .selectFirst("h1.entry-title")
-                ?.text()
-                ?.trim()
-                ?.isNotEmpty() == true
-
-            return when {
-                isSearch -> ImportedPageType.SEARCH
-                hasDetailTitle -> ImportedPageType.DETAIL
-                hasCards -> ImportedPageType.LISTING
-                else -> null
-            }
         }
     }
 }

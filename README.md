@@ -5,7 +5,7 @@ Single-provider CloudStream extension project for **Crest** (`com.crest`), fixed
 - Main site: `https://uncutmaza.cc`
 - Search: `https://uncutmaza.cc/?s={query}`
 
-> **Status:** Crest v4.1 — parser, source extraction, diagnostics, security, Settings upgrades, and **manual WebView page import** are implemented and covered by local deterministic unit tests. The live website currently responds to ordinary HTTP requests with `HTTP 403` and `CF-Mitigated: challenge`. Crest reports that accurately and **does not** bypass Cloudflare challenges. A visible browser in Settings lets you complete verification manually and explicitly import the current page for Crest to parse.
+> **Status:** Crest v4.2 — parser, source extraction, diagnostics, security, Settings upgrades, and **manual WebView page import** are implemented and covered by local deterministic unit tests. The live website currently responds to ordinary HTTP requests with `HTTP 403` and `CF-Mitigated: challenge`. Crest reports that accurately and **does not** bypass Cloudflare challenges. A visible browser in Settings lets you complete verification manually and explicitly import the current page for Crest to parse.
 
 ## Features
 
@@ -15,14 +15,14 @@ Single-provider CloudStream extension project for **Crest** (`com.crest`), fixed
 - **Video source discovery:** `<video src>`, nested `<source src>`, standalone `video source[src]`, and `<iframe src>`. Advertising overlays are ignored. Duplicate URLs are removed. Direct sources carry referer and explicit quality; `<track>` subtitle data is collected when present. Iframe embeds are resolved through CloudStream extractors rather than treated as direct video files.
 - **Networking/security:** same-origin API credential scoping, HTTPS-only Authorized API base URLs, credential stripping on cross-origin redirects, manual redirect loop/limit protection for credentialed requests, coroutine cancellation propagation, and redacted diagnostics.
 - **Sanitized diagnostics:** only method, redacted URLs, status, Content-Type, Server, CF-Mitigated, CF-Ray, manual redirect hops, and classification are recorded. Cookies, clearance tokens, authorization values, API keys, and session credentials are never logged or exported.
-- **Manual WebView page import:** a visible browser (`CrestWebsiteWebViewDialog`) opens `https://uncutmaza.cc/` for manual Cloudflare verification and normal browsing. Pressing **Import Current Page** reads the rendered `document.documentElement.outerHTML` via `evaluateJavascript`, validates the current URL is on the UncutMaza HTTPS site, and stores a bounded snapshot (canonical URL, HTML, timestamp, detected page type) in app-private files. No cookies, `cf_clearance`, or authentication tokens are read, exported, or replayed.
+- **Manual WebView page import:** a visible browser (`CrestWebsiteWebViewDialog`) opens `https://uncutmaza.cc/` for manual Cloudflare verification and normal browsing. Import stays disabled until navigation finishes; pressing **Import Current Page** reads a structured readiness probe (`readyState`, URL, title, rendered HTML, body text, card/detail/video counts) via `evaluateJavascript`, waits up to 8 seconds for rendered content, rejects `about:blank`/empty documents/unsupported pages, and stores a bounded snapshot (canonical URL, HTML, title, card count, timestamp, detected page type) in app-private files. Feedback reports page type, title, card count, HTML size, canonical URL, and import time. No cookies, `cf_clearance`, or authentication tokens are read, exported, or replayed.
 - **Settings:** Connection, Website Browser, Actions, and Authorized API sections; Open UncutMaza Website; last imported page and timestamp; Clear Imported Pages; Test Connection; Copy Diagnostics; collapsed Technical Details; password-style credential fields; HTTPS requirement; challenge explanation; confirmation before clearing settings.
 
 ## Structure
 
 - `settings.gradle.kts` — Gradle settings and module inclusion.
 - `build.gradle.kts` — Shared Android/Kotlin/CloudStream configuration (`AGP 8.7.3`, `Kotlin 2.4.0`, `compileSdk 35`, `minSdk 21`, Jackson pinned to `2.13.1`).
-- `Crest/build.gradle.kts` — Plugin metadata (version `4`, description, authors, status, TV types, language).
+- `Crest/build.gradle.kts` — Plugin metadata (version `5`, description, authors, status, TV types, language).
 - `Crest/src/main/kotlin/com/crest/CrestPlugin.kt` — `@CloudstreamPlugin` entry point registering `CrestProvider` and settings.
 - `Crest/src/main/kotlin/com/crest/CrestProvider.kt` — `MainAPI` integration, quality mapping, subtitle emission, extractor integration.
 - `Crest/src/main/kotlin/com/crest/CrestParser.kt` — Plain Jsoup parsing, HTML-string entry points (`parseListingHtml`, `parseDetailHtml`, `parseVideoSourcesHtml`), and URL normalization helpers.
@@ -56,7 +56,7 @@ Because Crest's normal HTTP client cannot (and must not try to) bypass Cloudflar
 
 1. Open **Crest Settings → Website Browser → Open UncutMaza Website**.
 2. In the visible browser, complete Cloudflare verification **manually** and browse the site normally.
-3. When the page you want is displayed, press **Import Current Page**. Crest reads the rendered HTML with `evaluateJavascript` and saves a snapshot only for that exact canonical URL.
+3. When the page you want has finished loading, press **Import Current Page**. Crest reads the rendered HTML with `evaluateJavascript`, waits briefly for the page to finish rendering if needed, and saves a snapshot only for that exact canonical URL. Pages that are still loading, empty, unsupported, or Cloudflare interstitials are rejected with a readable message.
 4. Return to CloudStream. Crest's existing `CrestParser` parses the imported HTML for:
    - the homepage / listing pages (`fetchHomepage`),
    - the manually searched results page (`search`, when the canonical `?s=...` URL exactly matches the imported page),
@@ -68,6 +68,7 @@ Important behavior and limits:
 - **Exact URL matching:** a snapshot is used only when its canonical URL equals the requested page. An unrelated snapshot is never substituted. When no snapshot matches and the normal HTTP request fails, the diagnostic explains that no imported snapshot matches and how to import the page.
 - **Manual search only:** CloudStream's search box does not drive the WebView. To see search results, manually use the site's search in the browser, then import that `?s=...` results page. CloudStream's `search()` only finds that snapshot when the generated URL matches the imported page; this is not fully automatic CloudStream search.
 - **Refresh:** importing the same URL again overwrites the snapshot with fresh HTML and a new timestamp.
+- **Invalid imports never load empty:** a rejected or empty page is never served as a successful empty homepage; CloudStream shows a diagnostic instead. Older invalid snapshots saved by previous versions are discarded on lookup.
 - **Policy:** only `https://uncutmaza.cc` (with `www.` folded to the apex) is accepted; snapshots expire after 24 hours; at most 8 snapshots are kept (oldest evicted); a single page is limited to 1,500,000 characters; empty HTML and unfinished Cloudflare verification pages are rejected.
 - **No cookie transfer:** WebView cookies/localStorage remain in the normal WebView store for manual browsing, but Crest never reads, exports, logs, or replays them. Direct media requests use ordinary Crest referer headers only.
 - **No logging of page HTML:** snapshot contents are stored locally and never written to diagnostics or logs.

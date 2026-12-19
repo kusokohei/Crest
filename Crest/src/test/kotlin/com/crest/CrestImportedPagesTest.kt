@@ -463,9 +463,15 @@ class CrestImportedPagesTest {
     }
 
     @Test
-    fun dataSource_handlesImportedSnapshotWithoutDetailMetadata() = runBlocking {
+    fun dataSource_rejectsSnapshotWithoutDetailMetadataInsteadOfSuccessfulLoad() = runBlocking {
+        // The store no longer accepts an unsupported detail page at import time.
         val store = ImportedPagesStore(InMemoryStorage(), clock = { 50_000L })
-        store.save("$baseUrl/movie/odd", "<html><body><p>No title here</p></body></html>")
+        val saved = store.save("$baseUrl/movie/odd", "<html><body><p>No title here</p></body></html>")
+        assertTrue(saved is ImportSaveResult.Rejected)
+        assertNull(store.find("$baseUrl/movie/odd"))
+
+        // Defense in depth: even if an invalid snapshot reached the data source (for
+        // example a legacy entry or synthetic provider), load must not succeed empty.
         val source = HtmlCrestDataSource(
             network = CrestNetwork(object : CrestHttpTransport {
                 override suspend fun get(
@@ -476,7 +482,18 @@ class CrestImportedPagesTest {
                 ): HttpResponseSnapshot = error("network must not be called")
             }),
             baseUrl = baseUrl,
-            importedSnapshotProvider = store::find
+            importedSnapshotProvider = { url ->
+                if (url == "$baseUrl/movie/odd") {
+                    ImportedPageSnapshot(
+                        url = "$baseUrl/movie/odd",
+                        html = "<html><body><p>No title here</p></body></html>",
+                        importedAtMillis = 1L,
+                        pageType = ImportedPageType.DETAIL
+                    )
+                } else {
+                    null
+                }
+            }
         )
 
         val result = source.fetchDetail("$baseUrl/movie/odd")
