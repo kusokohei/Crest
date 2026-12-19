@@ -390,14 +390,16 @@ class ImportedPagesStore(
             )
         }
 
-        val cardElements = document.select("a[data-title]")
+        // Single shared strategy: the same detection rules the parser uses for listings.
+        val detection = CrestListingCards.detect(document, canonicalUrl)
         val detailTitle = document.selectFirst("h1.entry-title")
             ?.text()
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
         val videoCount = document.select("video").size
         val bodyText = document.body().text().trim()
-        val hasAnyContent = cardElements.isNotEmpty() ||
+        val hasAnyContent = detection.primaryCardCount > 0 ||
+            detection.candidateThumbnailLinks > 0 ||
             detailTitle != null ||
             videoCount > 0 ||
             bodyText.isNotEmpty()
@@ -411,11 +413,11 @@ class ImportedPagesStore(
         }
 
         val documentTitle = document.title().trim().take(300)
-        val parsedCards = if (cardElements.isNotEmpty()) {
-            CrestParser.parseListingHtml(html, canonicalUrl)
-        } else {
-            emptyList()
-        }
+        val parsedCards = detection.items
+        val counts = "Candidate anchors found: ${detection.candidateAnchors}, " +
+            "candidate thumbnail links found: ${detection.candidateThumbnailLinks}, " +
+            "valid cards: ${detection.validCardCount}."
+        val reason = detection.reason.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
 
         if (isSearchUrl(canonicalUrl)) {
             if (parsedCards.isNotEmpty()) {
@@ -431,15 +433,17 @@ class ImportedPagesStore(
                         "query. Open a search with matching videos, wait for it to load, then try again."
                 )
             }
-            if (cardElements.isNotEmpty()) {
+            if (detection.primaryCardCount > 0 || detection.candidateThumbnailLinks > 0) {
                 return ContentValidation.Invalid(
-                    "Import rejected: this search page contains video cards (a[data-title]) but " +
-                        "none could be parsed (missing title or link). Wait for the results to finish loading and try again."
+                    "Import rejected: this search page contains video cards (a[data-title] or linked " +
+                        "thumbnail cards) but none could be parsed (missing title or link). $counts$reason " +
+                        "Wait for the results to finish loading and try again."
                 )
             }
             return ContentValidation.Invalid(
                 "Import rejected: this search page did not contain any video listing cards " +
-                    "(a[data-title]) or a recognizable no-results message. Wait for the results to load, then try again."
+                    "(a[data-title] or linked thumbnail cards) or a recognizable no-results message. " +
+                    "$counts$reason Wait for the results to load, then try again."
             )
         }
 
@@ -454,21 +458,35 @@ class ImportedPagesStore(
                 )
             }
             if (parsedCards.isNotEmpty()) {
+                // Structural fallback cards on the homepage require the recognizable listing
+                // heading so a heading-less page with incidental linked thumbnails is never
+                // accepted as the homepage listing.
+                if (detection.usedStructuralFallback &&
+                    !CrestListingCards.hasListingHeading(document)
+                ) {
+                    return ContentValidation.Invalid(
+                        "Import rejected: the homepage has linked thumbnail cards but no " +
+                            "recognizable listing heading (such as \"Latest videos\"). $counts$reason " +
+                            "Wait for the video listing to appear, then try again."
+                    )
+                }
                 return ContentValidation.Valid(
                     pageType = ImportedPageType.LISTING,
                     title = documentTitle.ifEmpty { "Homepage" },
                     cardCount = parsedCards.size
                 )
             }
-            if (cardElements.isNotEmpty()) {
+            if (detection.primaryCardCount > 0) {
                 return ContentValidation.Invalid(
                     "Import rejected: video listing cards (a[data-title]) were found but none could be " +
-                        "parsed (missing title or link). Wait for the homepage to finish rendering and try again."
+                        "parsed (missing title or link). $counts$reason Wait for the homepage to finish " +
+                        "rendering and try again."
                 )
             }
             return ContentValidation.Invalid(
-                "Import rejected: the homepage has no video listing cards (a[data-title]) or detail title " +
-                    "(h1.entry-title). Wait for the video listing to appear, then try again."
+                "Import rejected: the homepage has no video listing cards (a[data-title] or linked " +
+                    "thumbnail cards) or detail title (h1.entry-title). $counts$reason Wait for the " +
+                    "video listing to appear, then try again."
             )
         }
 
@@ -488,15 +506,17 @@ class ImportedPagesStore(
                 cardCount = parsedCards.size
             )
         }
-        if (cardElements.isNotEmpty()) {
+        if (detection.primaryCardCount > 0 || detection.candidateThumbnailLinks > 0) {
             return ContentValidation.Invalid(
-                "Import rejected: video listing cards (a[data-title]) were found but none could be " +
-                    "parsed (missing title or link). Wait for the page to finish rendering and try again."
+                "Import rejected: video listing cards (a[data-title] or linked thumbnail cards) were " +
+                    "found but none could be parsed (missing title or link). $counts$reason Wait for " +
+                    "the page to finish rendering and try again."
             )
         }
         return ContentValidation.Invalid(
-            "Import rejected: no video listing cards (a[data-title]) or detail title " +
-                "(h1.entry-title) were found. This is not a supported UncutMaza listing, search results, or detail page."
+            "Import rejected: no video listing cards (a[data-title] or linked thumbnail cards) or " +
+                "detail title (h1.entry-title) were found. $counts$reason This is not a supported " +
+                "UncutMaza listing, search results, or detail page."
         )
     }
 

@@ -158,7 +158,7 @@ class HtmlCrestDataSource(
                         status = AccessStatus.PARSING_ERROR,
                         message = CrestHomepage.IMPORTED_HOMEPAGE_NO_CARDS_MESSAGE,
                         detail = "Parsing failed: the imported homepage snapshot contains no recognized video " +
-                            "listing cards (a[data-title]). Open Website Browser, navigate to " +
+                            "listing cards (a[data-title] or linked thumbnail cards). Open Website Browser, navigate to " +
                             "${ImportedPagesStore.SITE_HOME_URL}, wait for the video listing to appear, then select Import Current Page.",
                         url = CrestAccessDiagnostics.redactSecrets(lookup.url)
                     )
@@ -176,7 +176,7 @@ class HtmlCrestDataSource(
                 return CrestSourceResult.Failure(
                     DiagnosticResult(
                         status = AccessStatus.PARSING_ERROR,
-                        message = "Parsing failed: the imported page snapshot contains no video listing cards (a[data-title]).",
+                        message = "Parsing failed: the imported page snapshot contains no video listing cards (a[data-title] or linked thumbnail cards).",
                         detail = "Re-import the page in Crest Settings → Website Browser after it has finished rendering.",
                         url = CrestAccessDiagnostics.redactSecrets(snapshot.url)
                     )
@@ -195,7 +195,7 @@ class HtmlCrestDataSource(
                     status = AccessStatus.PARSING_ERROR,
                     message = CrestHomepage.IMPORTED_HOMEPAGE_NO_CARDS_MESSAGE,
                     detail = "Parsing failed: the imported homepage snapshot contains no recognized video " +
-                        "listing cards (a[data-title]). Open Website Browser, navigate to " +
+                        "listing cards (a[data-title] or linked thumbnail cards). Open Website Browser, navigate to " +
                         "${ImportedPagesStore.SITE_HOME_URL}, wait for the video listing to appear, then select Import Current Page.",
                     url = CrestAccessDiagnostics.redactSecrets(snapshot.url)
                 )
@@ -238,7 +238,7 @@ class HtmlCrestDataSource(
                 if (items.isEmpty()) {
                     val detail = buildString {
                         append("Parser failed: the fetched HTML did not contain the expected listing cards ")
-                        append("(a[data-title]). This is a parsing failure, not a Cloudflare challenge.")
+                        append("(a[data-title] or linked thumbnail cards). This is a parsing failure, not a Cloudflare challenge.")
                         if (homepageMissing) {
                             append(' ')
                             append(CrestHomepage.HOMEPAGE_MISSING_MESSAGE)
@@ -298,7 +298,7 @@ class HtmlCrestDataSource(
                 return CrestSourceResult.Failure(
                     DiagnosticResult(
                         status = AccessStatus.PARSING_ERROR,
-                        message = "Parsing failed: the imported search results snapshot contains no video listing cards (a[data-title]).",
+                        message = "Parsing failed: the imported search results snapshot contains no video listing cards (a[data-title] or linked thumbnail cards).",
                         detail = "Re-import the search results page in Crest Settings → Website Browser after it has finished rendering.",
                         url = CrestAccessDiagnostics.redactSecrets(snapshot.url)
                     )

@@ -59,7 +59,7 @@ data class ParsedDetail(
 )
 
 object CrestParser {
-    private val THUMBNAIL_ATTR_PRIORITY = listOf("data-lazy-src", "data-src", "src")
+    internal val THUMBNAIL_ATTR_PRIORITY = listOf("data-lazy-src", "data-src", "src")
     private const val AD_OVERLAY_SELECTOR =
         ".wps-player__happy-inside, .ad-overlay, .advertisement, [data-ad], [class*=advert]"
 
@@ -144,50 +144,19 @@ object CrestParser {
     }
 
     /**
-     * Parses a listing or search-results page using the verified card selectors:
-     * - Card: `a[data-title]`
-     * - URL: `href`
-     * - Title: `data-title` (fallback: `.entry-header span`)
-     * - Thumbnail: `img.video-main-thumb` (`data-lazy-src` -> `data-src` -> `src`)
-     * - Metadata: `.duration`, `.views`, `.rating-bar`, `.hd-video`
+     * Parses a listing or search-results page through the single shared detection
+     * strategy in [CrestListingCards]: first the previously confirmed `a[data-title]`
+     * cards (URL `href`, title `data-title` with `.entry-header span` fallback,
+     * thumbnail `img.video-main-thumb` with `data-lazy-src` -> `data-src` -> `src`,
+     * metadata `.duration`/`.views`/`.rating-bar`/`.hd-video`), and only when no
+     * `a[data-title]` exists, the strictly filtered structural fallback for anchors
+     * containing valid linked thumbnails and usable titles.
      *
      * Titles are normalized and duplicate result URLs are removed.
      */
     fun parseListing(document: Document, baseUrl: String): List<ParsedItem> {
         if (looksLikeChallengePage(document)) return emptyList()
-
-        val seenUrls = LinkedHashSet<String>()
-        val results = mutableListOf<ParsedItem>()
-
-        for (card in document.select("a[data-title]")) {
-            val itemUrl = normalizeUrl(card.attr("href"), baseUrl) ?: continue
-            if (!seenUrls.add(itemUrl)) continue
-
-            val rawTitle = extractCardTitle(card) ?: continue
-            val normalized = CrestTitleNormalizer.normalize(rawTitle)
-            val displayTitle = normalized.displayTitle.takeIf { it.isNotBlank() } ?: continue
-
-            val thumbEl = card.selectFirst("img.video-main-thumb")
-            val posterUrl = extractImageUrl(thumbEl, baseUrl, THUMBNAIL_ATTR_PRIORITY)
-
-            results.add(
-                ParsedItem(
-                    title = displayTitle,
-                    url = itemUrl,
-                    posterUrl = posterUrl,
-                    duration = card.selectFirst(".duration")?.text()?.trim()?.takeIf { it.isNotEmpty() },
-                    views = card.selectFirst(".views")?.text()?.trim()?.takeIf { it.isNotEmpty() },
-                    rating = extractRating(card),
-                    isHd = card.selectFirst(".hd-video") != null,
-                    season = normalized.season,
-                    episode = normalized.episode,
-                    year = normalized.year,
-                    quality = normalized.quality
-                )
-            )
-        }
-
-        return results
+        return CrestListingCards.detect(document, baseUrl).items
     }
 
     /**
@@ -310,7 +279,7 @@ object CrestParser {
         return sources
     }
 
-    private fun extractCardTitle(card: Element): String? {
+    internal fun extractCardTitle(card: Element): String? {
         val dataTitle = card.attr("data-title").trim()
         if (dataTitle.isNotEmpty()) return dataTitle
 
@@ -320,7 +289,7 @@ object CrestParser {
             ?.takeIf { it.isNotEmpty() }
     }
 
-    private fun extractRating(card: Element): String? {
+    internal fun extractRating(card: Element): String? {
         val bar = card.selectFirst(".rating-bar") ?: return null
         val spanText = bar.selectFirst("span")?.text()?.trim()
         if (!spanText.isNullOrEmpty()) return spanText
@@ -341,7 +310,7 @@ object CrestParser {
         return extractImageUrl(thumbEl, baseUrl, THUMBNAIL_ATTR_PRIORITY)
     }
 
-    private fun extractImageUrl(
+    internal fun extractImageUrl(
         element: Element?,
         baseUrl: String,
         attrPriority: List<String>

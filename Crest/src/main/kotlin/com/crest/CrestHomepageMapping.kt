@@ -27,11 +27,11 @@ object CrestHomepage {
 
     /** The imported homepage snapshot exists but its HTML has no recognized cards. */
     const val IMPORTED_HOMEPAGE_NO_CARDS_MESSAGE =
-        "Parsing failed: the imported homepage snapshot contains no video listing cards (a[data-title])."
+        "Parsing failed: the imported homepage snapshot contains no video listing cards (a[data-title] or linked thumbnail cards)."
 
     /** Live HTML was fetched successfully, but parser extraction found no cards. */
     const val PARSER_FAILED_MESSAGE =
-        "Parser failed: no video listing cards (a[data-title]) were found in the fetched homepage HTML."
+        "Parser failed: no video listing cards (a[data-title] or linked thumbnail cards) were found in the fetched homepage HTML."
 
     /** The homepage had cards, but CloudStream item conversion produced nothing. */
     const val MAPPING_EMPTY_MESSAGE =

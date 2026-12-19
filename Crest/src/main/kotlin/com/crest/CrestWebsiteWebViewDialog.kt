@@ -32,6 +32,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatDialogFragment
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.jsoup.Jsoup
 
 /**
  * Structured result of the on-demand JavaScript probe run by the visible browser.
@@ -47,12 +48,20 @@ data class WebViewPageProbe(
     val hasDetailTitle: Boolean,
     val videoCount: Int,
     val bodyTextSample: String,
-    val challengeDetected: Boolean = false
+    val challengeDetected: Boolean = false,
+    val linkedCardCandidates: Int = 0,
+    val listingHeading: Boolean = false
 ) {
     val isComplete: Boolean get() = readyState.equals("complete", ignoreCase = true)
+    val isInteractive: Boolean get() = readyState.equals("interactive", ignoreCase = true)
+
+    /** Primary `a[data-title]` count when present, otherwise the structural linked-card count. */
+    val effectiveCardCount: Int
+        get() = if (cardCount > 0) cardCount else linkedCardCandidates
 
     val hasMeaningfulContent: Boolean
-        get() = cardCount > 0 || hasDetailTitle || videoCount > 0 || bodyTextLength > 0
+        get() = cardCount > 0 || linkedCardCandidates > 0 || hasDetailTitle ||
+            videoCount > 0 || bodyTextLength > 0
 }
 
 /**
@@ -68,12 +77,19 @@ data class WebViewReadiness(
     val hasDetailTitle: Boolean,
     val videoCount: Int,
     val bodyTextSample: String,
-    val challengeDetected: Boolean = false
+    val challengeDetected: Boolean = false,
+    val linkedCardCandidates: Int = 0,
+    val listingHeading: Boolean = false
 ) {
     val isComplete: Boolean get() = readyState.equals("complete", ignoreCase = true)
     val isInteractive: Boolean get() = readyState.equals("interactive", ignoreCase = true)
+
+    /** Primary `a[data-title]` count when present, otherwise the structural linked-card count. */
+    val effectiveCardCount: Int
+        get() = if (cardCount > 0) cardCount else linkedCardCandidates
+
     val hasStructuralContent: Boolean
-        get() = cardCount > 0 || hasDetailTitle || videoCount > 0
+        get() = cardCount > 0 || linkedCardCandidates > 0 || hasDetailTitle || videoCount > 0
 }
 
 /**
@@ -145,7 +161,9 @@ object CrestJavascriptResult {
                 hasDetailTitle = flag("hasDetailTitle"),
                 videoCount = number("videoCount"),
                 bodyTextSample = text("bodyTextSample").take(400),
-                challengeDetected = flag("challengeDetected")
+                challengeDetected = flag("challengeDetected"),
+                linkedCardCandidates = number("linkedCardCandidates"),
+                listingHeading = flag("listingHeading")
             )
         } catch (_: Exception) {
             null
@@ -191,7 +209,9 @@ object CrestJavascriptResult {
                 hasDetailTitle = flag("hasDetailTitle"),
                 videoCount = number("videoCount"),
                 bodyTextSample = text("bodyTextSample").take(400),
-                challengeDetected = flag("challengeDetected")
+                challengeDetected = flag("challengeDetected"),
+                linkedCardCandidates = number("linkedCardCandidates"),
+                listingHeading = flag("listingHeading")
             )
         } catch (_: Exception) {
             null
@@ -214,6 +234,21 @@ object CrestImportReadiness {
     enum class Readiness { READY, INVALID_URL, WAIT }
 
     /**
+     * Shared non-serializing JS helpers used by the readiness and capture scripts to count
+     * genuine linked thumbnail cards and recognize a listing heading. They mirror the
+     * structural fallback in [CrestListingCards]; final parsing always uses the Kotlin
+     * implementation on the captured HTML. They never read cookies, storage, or credentials.
+     */
+    const val LISTING_CARD_JS: String =
+        "var cls=function(e){try{return e&&e.className&&typeof e.className==='string'?e.className.trim().slice(0,120):'';}catch(x){return '';}};" +
+            "var excludedCard=function(el){var p=el;while(p&&p.nodeType===1){var tag=String(p.tagName||'').toLowerCase();if(tag==='nav'||tag==='header'||tag==='footer'||tag==='aside')return true;var c=(cls(p)+' '+String(p.id||'')).toLowerCase();if(/(^|[^a-z])(nav|menu|logo|brand|footer|header|sidebar|widget|advert|sponsor|social|share|breadcrumb|pagination|pager|consent)([^a-z]|${'$'})/.test(c))return true;p=p.parentElement;}return false;};" +
+            "var goodImg=function(el){var imgs=el.querySelectorAll('img');var at=['data-lazy-src','data-src','src'];for(var i=0;i<imgs.length&&i<8;i++){var im=imgs[i];for(var j=0;j<at.length;j++){var s=String(im.getAttribute(at[j])||'').trim();if(!s||/^data:/i.test(s)||/^about:/i.test(s)||/\\.svg([?#]|${'$'})/i.test(s))continue;if(/^https?:\\/\\//i.test(s)||s.charAt(0)==='/'||s.indexOf('//')===0)return true;}}return false;};" +
+            "var detailLike=function(h){var u;try{u=new URL(h,location.href);}catch(e){return false;}if(u.protocol!=='https:')return false;var host=u.hostname.toLowerCase().replace(/^www\\./,'');if(host!=='uncutmaza.cc')return false;var p=u.pathname||'/';if(p==='/'||p==='')return false;if(/^\\/(category|tag|author|page|feed|search|wp-|wp-content|wp-json|login|register|account|contact|privacy|dmca|about|terms|disclaimer)(\\/|${'$'})/i.test(p))return false;if(/\\.(jpg|jpeg|png|gif|webp|svg|css|js|zip|rar|pdf)${'$'}/i.test(p))return false;if(/[?&]s=/.test(u.search||''))return false;if(/\\/page\\/\\d+\\/?${'$'}/i.test(p))return false;return true;};" +
+            "var usableTitle=function(a){var t=String(a.getAttribute('data-title')||a.getAttribute('title')||a.getAttribute('aria-label')||'').trim();var gen=/^(hd|4k|1080p|720p|480p|360p|logo|avatar|image|img|thumbnail|thumb|untitled|no image|banner)${'$'}/i;if(t.length<2||gen.test(t))t='';if(!t){var im=a.querySelector('img[alt]');if(im){var alt=String(im.getAttribute('alt')||'').trim();if(alt.length>=2&&!gen.test(alt))t=alt;}}if(!t)t=String(a.innerText||a.textContent||'').replace(/\\s+/g,' ').trim().slice(0,120);return t.length>=2;};" +
+            "var linkedCardCount=function(d){var anchors=d.querySelectorAll('a[href]');var n=0;var seen={};for(var i=0;i<anchors.length&&i<300;i++){var a=anchors[i];if(excludedCard(a))continue;var h=String(a.getAttribute('href')||'').trim();if(!h||h==='#'||/^(javascript:|mailto:|tel:|data:|about:)/i.test(h))continue;if(!detailLike(h))continue;var key;try{key=new URL(h,location.href).href.split('#')[0];}catch(e){continue;}if(seen[key])continue;var ok=goodImg(a);if(!ok){var p=a.parentElement;var hops=0;while(p&&hops<3){var tg=String(p.tagName||'').toLowerCase();if(tg==='body'||tg==='main')break;var pi=p.querySelectorAll('img');if(pi.length>0&&pi.length<=2&&goodImg(p)){ok=true;break;}p=p.parentElement;hops++;}}if(!ok)continue;if(!usableTitle(a))continue;seen[key]=1;n++;}return n;};" +
+            "var hasListingHeading=function(d){try{var hs=d.querySelectorAll('h1,h2,h3,h4,h5,h6,[class*=\"title\"],[class*=\"heading\"]');for(var i=0;i<hs.length&&i<200;i++){var s=String(hs[i].textContent||'').replace(/\\s+/g,' ').trim().toLowerCase();if(/(latest|new|recent)\\s+(video|movie|upload|release)s?/.test(s))return true;}}catch(e){}return false;};"
+
+    /**
      * Probe script evaluated only after the user presses Import Current Page. It returns
      * a structured snapshot of the rendered document; no cookies, localStorage, or
      * credentials are accessed.
@@ -229,6 +264,7 @@ object CrestImportReadiness {
             "lb.indexOf('enable javascript and coo'+'kies to continue')>=0||" +
             "lb.indexOf('checking your browser before accessing')>=0||" +
             "!!d.querySelector('#challenge-form,#cf-challenge-running,#challenge-error-text,.cf-browser-verification');" +
+            LISTING_CARD_JS +
             "return {" +
             "url:String(location.href||'')," +
             "title:title," +
@@ -236,6 +272,8 @@ object CrestImportReadiness {
             "html:r?String(r.outerHTML||''):''," +
             "bodyTextLength:t.length," +
             "cardCount:d.querySelectorAll('a[data-title]').length," +
+            "linkedCardCandidates:linkedCardCount(d)," +
+            "listingHeading:hasListingHeading(d)," +
             "hasDetailTitle:!!d.querySelector('h1.entry-title')," +
             "videoCount:d.querySelectorAll('video').length," +
             "challengeDetected:challenge," +
@@ -258,12 +296,15 @@ object CrestImportReadiness {
             "lb.indexOf('enable javascript and coo'+'kies to continue')>=0||" +
             "lb.indexOf('checking your browser before accessing')>=0||" +
             "!!d.querySelector('#challenge-form,#cf-challenge-running,#challenge-error-text,.cf-browser-verification');" +
+            LISTING_CARD_JS +
             "return {" +
             "url:String(location.href||'')," +
             "title:title," +
             "readyState:String(d.readyState||'')," +
             "bodyTextLength:t.length," +
             "cardCount:d.querySelectorAll('a[data-title]').length," +
+            "linkedCardCandidates:linkedCardCount(d)," +
+            "listingHeading:hasListingHeading(d)," +
             "hasDetailTitle:!!d.querySelector('h1.entry-title')," +
             "videoCount:d.querySelectorAll('video').length," +
             "challengeDetected:challenge," +
@@ -282,10 +323,38 @@ object CrestImportReadiness {
             return Readiness.INVALID_URL
         }
         if (ImportedPagesStore.canonicalize(snapshot.url) == null) return Readiness.INVALID_URL
-        val structurallyReady = snapshot.hasStructuralContent ||
+        val structurallyReady = isStructurallyReady(snapshot) ||
             ImportedPagesStore.looksLikeNoResultsText(snapshot.bodyTextSample)
         if (!structurallyReady) return Readiness.WAIT
         return if (snapshot.isComplete || snapshot.isInteractive) Readiness.READY else Readiness.WAIT
+    }
+
+    /**
+     * Structural readiness shared by all readiness checks. `a[data-title]` cards, a detail
+     * title, or video elements count directly. Structural linked-thumbnail candidates are
+     * accepted only when accompanied by a recognizable listing heading on the canonical
+     * root homepage; a visible heading alone is never sufficient.
+     */
+    private fun isStructurallyReady(snapshot: WebViewReadiness): Boolean {
+        if (snapshot.cardCount > 0) return true
+        if (snapshot.hasDetailTitle || snapshot.videoCount > 0) return true
+        if (snapshot.linkedCardCandidates > 0) {
+            val isRootHome = ImportedPagesStore.canonicalize(snapshot.url) ==
+                ImportedPagesStore.SITE_HOME_URL
+            if (!isRootHome || snapshot.listingHeading) return true
+        }
+        return false
+    }
+
+    private fun isStructurallyReady(probe: WebViewPageProbe): Boolean {
+        if (probe.cardCount > 0) return true
+        if (probe.hasDetailTitle || probe.videoCount > 0) return true
+        if (probe.linkedCardCandidates > 0) {
+            val isRootHome = ImportedPagesStore.canonicalize(probe.url) ==
+                ImportedPagesStore.SITE_HOME_URL
+            if (!isRootHome || probe.listingHeading) return true
+        }
+        return false
     }
 
     /**
@@ -298,8 +367,8 @@ object CrestImportReadiness {
         if (ImportedPagesStore.canonicalize(probe.url) == null) return false
         if (probe.html.isBlank()) return false
         if (ImportedPagesStore.isEmptyDocumentSkeleton(probe.html)) return false
-        val structurallyReady = probe.cardCount > 0 || probe.hasDetailTitle ||
-            probe.videoCount > 0 || ImportedPagesStore.looksLikeNoResultsText(probe.bodyTextSample)
+        val structurallyReady = isStructurallyReady(probe) ||
+            ImportedPagesStore.looksLikeNoResultsText(probe.bodyTextSample)
         if (!structurallyReady) return false
         return probe.readyState.equals("complete", ignoreCase = true) ||
             probe.readyState.equals("interactive", ignoreCase = true)
@@ -317,7 +386,7 @@ object CrestImportReadiness {
         if (ImportedPagesStore.canonicalize(probe.url) == null) return false
         if (probe.html.isBlank()) return false
         if (ImportedPagesStore.isEmptyDocumentSkeleton(probe.html)) return false
-        if (probe.cardCount > 0 || probe.hasDetailTitle || probe.videoCount > 0) return true
+        if (isStructurallyReady(probe)) return true
         return ImportedPagesStore.looksLikeNoResultsText(probe.bodyTextSample)
     }
 
@@ -910,10 +979,10 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
         val runId = importRunId
         val waiter = ImportProbeWaiter(
             webView = web,
-            onReady = { probe ->
+            onReady = { probe, diagnostics ->
                 if (runId == importRunId && dialog?.isShowing == true) {
                     currentTiming().markImportReady()
-                    saveProbeAndReport(probe)
+                    saveProbeAndReport(probe, diagnostics)
                 }
             },
             onInvalidUrl = {
@@ -951,7 +1020,10 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
         waiter.start()
     }
 
-    private fun saveProbeAndReport(probe: WebViewPageProbe) {
+    private fun saveProbeAndReport(
+        probe: WebViewPageProbe,
+        diagnostics: CrestDomDiagnostics? = null
+    ) {
         if (dialog?.isShowing != true) return
         val ctx = requireContext()
         setImportEnabled(true)
@@ -1003,7 +1075,18 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
             }
 
             is ImportSaveResult.Rejected -> {
-                showStatus("Import failed: ${outcome.message}")
+                val validCardCount = try {
+                    CrestListingCards.detect(Jsoup.parse(probe.html, currentUrl), currentUrl)
+                        .validCardCount
+                } catch (_: Throwable) {
+                    diagnostics?.listingCandidates ?: 0
+                }
+                val report = CrestImportDiagnostics.failureReport(
+                    diagnostics,
+                    validCardCount,
+                    outcome.message
+                )
+                showStatus("Import failed: ${outcome.message}\n\n$report")
                 Toast.makeText(ctx.applicationContext, "Import failed", Toast.LENGTH_SHORT).show()
             }
         }
@@ -1338,7 +1421,7 @@ private class LoadingTicker(
  */
 private class ImportProbeWaiter(
     private val webView: WebView,
-    private val onReady: (WebViewPageProbe) -> Unit,
+    private val onReady: (WebViewPageProbe, CrestDomDiagnostics?) -> Unit,
     private val onInvalidUrl: () -> Unit,
     private val onUnfinished: (WebViewPageProbe?) -> Unit,
     private val onImportReadiness: () -> Unit,
@@ -1349,11 +1432,13 @@ private class ImportProbeWaiter(
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private var stopped = false
+    private var cancelled = false
     private var serializeStarted = false
     private var deadline = 0L
 
     fun start() {
         stopped = false
+        cancelled = false
         serializeStarted = false
         deadline = clock() + maxWaitMs
         lightProbe()
@@ -1402,14 +1487,16 @@ private class ImportProbeWaiter(
             webView.evaluateJavascript(
                 CrestImportReadiness.PROBE_SCRIPT,
                 ValueCallback { raw ->
-                    if (stopped) return@ValueCallback
+                    if (cancelled) return@ValueCallback
                     stopped = true
                     onHtmlImportDuration(clock() - started)
                     val probe = CrestJavascriptResult.decodeProbe(raw)
                     when {
                         probe == null -> onUnfinished(null)
-                        CrestImportReadiness.isReadyForImportIncludingEarly(probe) -> onReady(probe)
-                        CrestImportReadiness.shouldAttemptSaveAfterTimeout(probe) -> onReady(probe)
+                        CrestImportReadiness.isReadyForImportIncludingEarly(probe) ->
+                            deliverWithDiagnostics(probe)
+                        CrestImportReadiness.shouldAttemptSaveAfterTimeout(probe) ->
+                            deliverWithDiagnostics(probe)
                         else -> onUnfinished(probe)
                     }
                 }
@@ -1421,7 +1508,30 @@ private class ImportProbeWaiter(
         }
     }
 
+    /**
+     * Runs the bounded diagnostic DOM probe once on Import and then delivers the full
+     * probe alongside the diagnostics. The diagnostic probe never serializes the whole
+     * document and never reads cookies, credentials, or storage; if it fails, the import
+     * proceeds with null diagnostics.
+     */
+    private fun deliverWithDiagnostics(probe: WebViewPageProbe) {
+        val deliver: (CrestDomDiagnostics?) -> Unit = { diagnostics ->
+            if (!cancelled) onReady(probe, diagnostics)
+        }
+        try {
+            webView.evaluateJavascript(
+                CrestImportDiagnostics.SCRIPT,
+                ValueCallback { raw ->
+                    deliver(CrestImportDiagnostics.decode(raw))
+                }
+            )
+        } catch (_: Throwable) {
+            deliver(null)
+        }
+    }
+
     fun cancel() {
+        cancelled = true
         stopped = true
         handler.removeCallbacksAndMessages(null)
     }

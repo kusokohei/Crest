@@ -69,7 +69,9 @@ class HomepageAutoImportDetector {
             reset()
             return HomepageAutoImportDecision(HomepageAutoImportState.WEBSITE_BROWSING)
         }
-        if (snapshot.cardCount <= 0) {
+        val cardCount = snapshot.effectiveCardCount
+        val structuralOnly = snapshot.cardCount <= 0 && snapshot.linkedCardCandidates > 0
+        if (cardCount <= 0 || (structuralOnly && !snapshot.listingHeading)) {
             reset()
             val state = if (snapshot.isComplete) {
                 HomepageAutoImportState.NO_VIDEO_CARDS_DETECTED
@@ -80,20 +82,20 @@ class HomepageAutoImportDetector {
         }
 
         val previous = previousCardCount
-        if (previous != null && previous == snapshot.cardCount) {
+        if (previous != null && previous == cardCount) {
             // Consume the confirmation so a single stable listing cannot trigger repeated
             // captures unless another pair of checks confirms it again.
             previousCardCount = null
             return HomepageAutoImportDecision(
                 state = HomepageAutoImportState.HOMEPAGE_LISTING_DETECTED,
-                cardCount = snapshot.cardCount,
+                cardCount = cardCount,
                 shouldCapture = true
             )
         }
-        previousCardCount = snapshot.cardCount
+        previousCardCount = cardCount
         return HomepageAutoImportDecision(
             state = HomepageAutoImportState.HOMEPAGE_LISTING_DETECTED,
-            cardCount = snapshot.cardCount,
+            cardCount = cardCount,
             shouldCapture = false
         )
     }
@@ -146,12 +148,15 @@ object CrestHomepageAutoImport {
             "lb.indexOf('enable javascript and coo'+'kies to continue')>=0||" +
             "lb.indexOf('checking your browser before accessing')>=0||" +
             "!!d.querySelector('#challenge-form,#cf-challenge-running,#challenge-error-text,.cf-browser-verification');" +
+            CrestImportReadiness.LISTING_CARD_JS +
             "return {" +
             "url:String(location.href||'')," +
             "title:title," +
             "readyState:String(d.readyState||'')," +
             "bodyTextLength:t.length," +
             "cardCount:d.querySelectorAll('a[data-title]').length," +
+            "linkedCardCandidates:linkedCardCount(d)," +
+            "listingHeading:hasListingHeading(d)," +
             "hasDetailTitle:!!d.querySelector('h1.entry-title')," +
             "videoCount:d.querySelectorAll('video').length," +
             "challengeDetected:challenge," +
@@ -302,12 +307,24 @@ object CrestHomepageAutoImport {
                 "This is a video detail page (h1.entry-title), not the homepage listing."
             )
         }
-        val parsed = CrestParser.parseListingHtml(probe.html, canonical)
+        val detection = CrestListingCards.detect(document, canonical)
+        if (detection.usedStructuralFallback && !CrestListingCards.hasListingHeading(document)) {
+            return HomepageCaptureCheck.Rejected(
+                HomepageAutoImportState.NO_VIDEO_CARDS_DETECTED,
+                "no recognizable listing heading (such as \"Latest videos\") was found on " +
+                    "${ImportedPagesStore.SITE_HOME_URL}."
+            )
+        }
+        val parsed = detection.items
         val mapped = CrestHomepage.mapHomepageItems(parsed, canonical)
         if (parsed.isEmpty() || mapped.isEmpty()) {
             return HomepageCaptureCheck.Rejected(
                 HomepageAutoImportState.NO_VIDEO_CARDS_DETECTED,
-                "wait for the video listing to appear on ${ImportedPagesStore.SITE_HOME_URL}."
+                "wait for the video listing to appear on ${ImportedPagesStore.SITE_HOME_URL}. " +
+                    "Candidate anchors found: ${detection.candidateAnchors}, candidate " +
+                    "thumbnail links found: ${detection.candidateThumbnailLinks}, valid cards: " +
+                    "${detection.validCardCount}." +
+                    detection.reason.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
             )
         }
         val title = document.title().trim().take(300).ifEmpty { "Homepage" }
