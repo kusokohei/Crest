@@ -2,8 +2,13 @@ package com.crest
 
 import android.annotation.SuppressLint
 import android.app.Dialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Typeface
 import android.os.Bundle
 import android.text.InputType
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -49,7 +54,7 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
             val target = if (mode == DataSourceMode.ORIGINAL_HTML) {
                 CrestProvider.DEFAULT_MAIN_URL
             } else {
-                creds.apiBaseUrl.orEmpty()
+                CrestAccessDiagnostics.redactSecrets(creds.apiBaseUrl.orEmpty())
             }
             activeModeText.text = "Active Mode: ${mode.displayName}\nTarget: $target"
         }
@@ -62,6 +67,45 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
         val statusText = TextView(ctx).apply {
             text = CrestSettings.getLastStatus()
             setPadding(0, 4, 0, pad / 2)
+        }
+
+        // Only the latest sanitized traffic record is kept; no request history is retained.
+        var latestTraffic: String? = CrestSettings.getLastTraffic()
+
+        val detailsText = TextView(ctx).apply {
+            text = latestTraffic ?: "No sanitized traffic diagnostic available yet."
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setPadding(0, 4, 0, pad / 2)
+            visibility = View.GONE
+        }
+
+        val detailsButton = Button(ctx).apply {
+            text = "Show Technical Details"
+            setOnClickListener {
+                if (detailsText.visibility == View.GONE) {
+                    detailsText.visibility = View.VISIBLE
+                    text = "Hide Technical Details"
+                } else {
+                    detailsText.visibility = View.GONE
+                    text = "Show Technical Details"
+                }
+            }
+        }
+
+        val copyButton = Button(ctx).apply {
+            text = "Copy Diagnostics"
+            setOnClickListener {
+                val sanitized = latestTraffic
+                    ?: CrestAccessDiagnostics.redactSecrets(statusText.text?.toString())
+                val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (clipboard != null) {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Crest Diagnostics", sanitized))
+                    Toast.makeText(ctx, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(ctx, "Clipboard unavailable", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
 
         val htmlSectionLabel = TextView(ctx).apply {
@@ -113,7 +157,8 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
                 } else {
                     "Original HTML Source"
                 }
-                statusText.text = "Testing $testedMode ($targetUrl)..."
+                statusText.text =
+                    "Testing $testedMode (${CrestAccessDiagnostics.redactSecrets(targetUrl)})..."
 
                 // Use the currently typed values for this one-off connection test without persisting secrets.
                 val testNetwork = CrestNetwork(
@@ -133,6 +178,9 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
                     }
                     CrestSettings.setLastStatus(diagnostic)
                     statusText.text = "[$testedMode]\n${CrestSettings.getLastStatus()}"
+                    latestTraffic = diagnostic.traffic?.format()
+                    detailsText.text =
+                        latestTraffic ?: "No sanitized traffic diagnostic available yet."
                     isEnabled = true
                 }
             }
@@ -147,6 +195,10 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
                 tokenInput.setText("")
                 updateModeLabel()
                 statusText.text = "Settings cleared. Active mode reverted to Original HTML Source."
+                latestTraffic = null
+                detailsText.text = "No sanitized traffic diagnostic available yet."
+                detailsText.visibility = View.GONE
+                detailsButton.text = "Show Technical Details"
                 Toast.makeText(ctx, "Crest settings cleared", Toast.LENGTH_SHORT).show()
             }
         }
@@ -155,6 +207,9 @@ class CrestSettingsFragment : AppCompatDialogFragment() {
         container.addView(statusLabel)
         container.addView(statusText)
         container.addView(testButton)
+        container.addView(detailsButton)
+        container.addView(detailsText)
+        container.addView(copyButton)
         container.addView(htmlSectionLabel)
         container.addView(apiSectionLabel)
         container.addView(noteText)

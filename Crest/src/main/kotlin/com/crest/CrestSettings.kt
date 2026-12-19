@@ -38,6 +38,7 @@ object CrestSettings {
     private const val KEY_API_KEY = "api_key"
     private const val KEY_BEARER_TOKEN = "bearer_token"
     private const val KEY_LAST_STATUS = "last_status"
+    private const val KEY_LAST_TRAFFIC = "last_traffic"
 
     @Volatile
     private var store: CrestKeyValueStore? = null
@@ -97,6 +98,15 @@ object CrestSettings {
             }
         }
         store?.putString(KEY_LAST_STATUS, safeSummary)
+        // Keep only the latest sanitized traffic record; no request history is retained.
+        store?.putString(KEY_LAST_TRAFFIC, diagnostic.traffic?.format().orEmpty())
+    }
+
+    /**
+     * Returns the latest sanitized traffic diagnostic, or null when none is available.
+     */
+    fun getLastTraffic(): String? {
+        return store?.getString(KEY_LAST_TRAFFIC)?.takeIf { it.isNotBlank() }
     }
 
     fun clear() {

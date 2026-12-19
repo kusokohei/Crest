@@ -33,6 +33,55 @@ data class HttpResponseSnapshot(
 )
 
 /**
+ * One observed redirect hop. URLs are redacted before they enter a [TrafficDiagnostic].
+ */
+data class RedirectHop(
+    val statusCode: Int,
+    val fromUrl: String,
+    val toUrl: String
+)
+
+/**
+ * Sanitized, allow-listed traffic diagnostics. Never contains request headers, response
+ * bodies, cookies, clearance tokens, authorization values, API keys, or session credentials.
+ * All URLs are redacted before construction.
+ */
+data class TrafficDiagnostic(
+    val method: String,
+    val requestUrl: String,
+    val statusCode: Int? = null,
+    val contentType: String? = null,
+    val server: String? = null,
+    val cfMitigated: String? = null,
+    val cfRay: String? = null,
+    val finalUrl: String? = null,
+    val redirects: List<RedirectHop> = emptyList(),
+    val classification: AccessStatus
+) {
+    /**
+     * Deterministic sanitized text used for Technical Details and Copy Diagnostics.
+     */
+    fun format(): String = buildString {
+        append("Method: ").append(method).append('\n')
+        append("Request URL: ").append(requestUrl).append('\n')
+        append("HTTP Status: ").append(statusCode?.toString() ?: "(no response)").append('\n')
+        append("Content-Type: ").append(contentType ?: "(not present)").append('\n')
+        append("Server: ").append(server ?: "(not present)").append('\n')
+        append("CF-Mitigated: ").append(cfMitigated ?: "(not present)").append('\n')
+        append("CF-Ray: ").append(cfRay ?: "(not present)").append('\n')
+        append("Final URL: ").append(finalUrl ?: "(none)").append('\n')
+        if (redirects.isNotEmpty()) {
+            append("Redirects:\n")
+            for (hop in redirects) {
+                append("  ").append(hop.statusCode).append(": ")
+                    .append(hop.fromUrl).append(" -> ").append(hop.toUrl).append('\n')
+            }
+        }
+        append("Classification: ").append(classification.name)
+    }
+}
+
+/**
  * Safe diagnostic summary. Messages are always passed through [CrestAccessDiagnostics.redactSecrets]
  * so tokens, API keys, or cookies are never exposed in logs or UI.
  */
@@ -41,7 +90,8 @@ data class DiagnosticResult(
     val httpCode: Int? = null,
     val message: String,
     val detail: String? = null,
-    val url: String? = null
+    val url: String? = null,
+    val traffic: TrafficDiagnostic? = null
 ) {
     val isOk: Boolean get() = status == AccessStatus.OK_HTML
 }
@@ -51,8 +101,9 @@ object CrestAccessDiagnostics {
     private val HEADER_SECRET_REGEX = Regex(
         """(?i)\b(authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n,;]+"""
     )
+    private val URL_USER_INFO_REGEX = Regex("""(?i)\b(https?://)[^/\s@]+@""")
     private val QUERY_SECRET_REGEX = Regex(
-        """(?i)([?&](?:api_?key|token|access_token|auth|secret|password|session)=)[^&\s]+"""
+        """(?i)([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth(?:orization|_token)?|token|secret|password|passwd|session(?:_id)?|cf_clearance|__cf_bm|clearance)=)[^&\s#]+"""
     )
     private val CF_CHALLENGE_BODY_MARKERS = listOf(
         "cf-browser-verification",
@@ -175,14 +226,64 @@ object CrestAccessDiagnostics {
     }
 
     /**
-     * Redacts common authorization headers, bearer tokens, cookies, and secret query parameters.
+     * Builds a sanitized traffic record using only allow-listed fields:
+     * method, redacted URLs, status, Content-Type, Server, CF-Mitigated, CF-Ray,
+     * manually observed redirect hops, and classification.
+     */
+    fun buildTrafficDiagnostic(
+        method: String,
+        requestUrl: String,
+        response: HttpResponseSnapshot?,
+        redirects: List<RedirectHop> = emptyList(),
+        classification: AccessStatus
+    ): TrafficDiagnostic {
+        val headers = response?.headers.orEmpty()
+        return TrafficDiagnostic(
+            method = sanitizeHeaderValue(method) ?: "GET",
+            requestUrl = redactSecrets(requestUrl),
+            statusCode = response?.statusCode,
+            contentType = sanitizeHeaderValue(
+                response?.contentType ?: headerValue(headers, "Content-Type")
+            ),
+            server = sanitizeHeaderValue(headerValue(headers, "Server")),
+            cfMitigated = sanitizeHeaderValue(headerValue(headers, "CF-Mitigated")),
+            cfRay = sanitizeHeaderValue(headerValue(headers, "CF-Ray")),
+            finalUrl = response?.url?.takeIf { it.isNotBlank() }?.let(::redactSecrets),
+            redirects = redirects.map {
+                RedirectHop(
+                    statusCode = it.statusCode,
+                    fromUrl = redactSecrets(it.fromUrl),
+                    toUrl = redactSecrets(it.toUrl)
+                )
+            },
+            classification = classification
+        )
+    }
+
+    /**
+     * Redacts common authorization headers, bearer tokens, cookies, URL user-info,
+     * and secret query parameters.
      */
     fun redactSecrets(input: String?): String {
         if (input.isNullOrEmpty()) return ""
         return input
+            .replace(URL_USER_INFO_REGEX, "$1[REDACTED]@")
             .replace(BEARER_REGEX, "$1[REDACTED]")
             .replace(HEADER_SECRET_REGEX, "$1: [REDACTED]")
             .replace(QUERY_SECRET_REGEX, "$1[REDACTED]")
+    }
+
+    private fun headerValue(headers: Map<String, String>, name: String): String? {
+        return headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+    }
+
+    private fun sanitizeHeaderValue(value: String?): String? {
+        val cleaned = value
+            ?.replace(Regex("""[\r\n\t\u0000-\u001F\u007F]+"""), " ")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return null
+        return redactSecrets(cleaned).take(200)
     }
 
     /**

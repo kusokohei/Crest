@@ -531,4 +531,225 @@ class CrestNetworkTest {
         assertTrue(result is CrestFetchResult.Success)
         assertEquals(true, sawAllowRedirects)
     }
+
+    @Test
+    fun redactSecrets_removesUrlUserInfoAndExtendedSecretQueryParams() {
+        val input = "https://user:pass@api.example.com/v1?api-key=k1&refresh_token=r1" +
+            "&session_id=s1&cf_clearance=c1&__cf_bm=b1&page=2"
+        val redacted = CrestAccessDiagnostics.redactSecrets(input)
+
+        assertFalse(redacted.contains("user:pass"))
+        assertFalse(redacted.contains("k1"))
+        assertFalse(redacted.contains("r1"))
+        assertFalse(redacted.contains("s1"))
+        assertFalse(redacted.contains("c1"))
+        assertFalse(redacted.contains("b1"))
+        assertTrue(redacted.contains("https://[REDACTED]@api.example.com"))
+        assertTrue(redacted.contains("page=2"))
+    }
+
+    @Test
+    fun trafficDiagnostic_containsOnlyAllowListedSanitizedFields() = runBlocking {
+        val transport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                return HttpResponseSnapshot(
+                    url = "https://user:pass@uncutmaza.cc/final?session=sesssecret&page=3",
+                    statusCode = 403,
+                    contentType = "text/html; charset=UTF-8",
+                    body = "<html><body>challenge</body></html>",
+                    headers = mapOf(
+                        "Server" to "cloudflare",
+                        "CF-Mitigated" to "challenge",
+                        "CF-Ray" to "abc123-LAX",
+                        "Set-Cookie" to "cf_clearance=cookievalue; Path=/",
+                        "Cookie" to "session=cookiecookie",
+                        "Authorization" to "Bearer authorsecret",
+                        "X-API-Key" to "apisecret"
+                    )
+                )
+            }
+        }
+
+        val result = CrestNetwork(transport)
+            .fetchHtml("$baseUrl/?api_key=topsecret&token=toksecret")
+        assertTrue(result is CrestFetchResult.Failure)
+        val diagnostic = (result as CrestFetchResult.Failure).diagnostic
+        assertEquals(AccessStatus.CHALLENGE_PAGE, diagnostic.status)
+        val traffic = diagnostic.traffic
+        assertTrue(traffic != null)
+        val formatted = traffic!!.format()
+
+        assertEquals("GET", traffic.method)
+        assertEquals(403, traffic.statusCode)
+        assertEquals("text/html; charset=UTF-8", traffic.contentType)
+        assertEquals("cloudflare", traffic.server)
+        assertEquals("challenge", traffic.cfMitigated)
+        assertEquals("abc123-LAX", traffic.cfRay)
+        assertEquals(AccessStatus.CHALLENGE_PAGE, traffic.classification)
+        assertTrue(formatted.contains("Method: GET"))
+        assertTrue(formatted.contains("HTTP Status: 403"))
+        assertTrue(formatted.contains("Classification: CHALLENGE_PAGE"))
+        assertTrue(formatted.contains("CF-Mitigated: challenge"))
+        assertTrue(formatted.contains("CF-Ray: abc123-LAX"))
+
+        assertFalse(formatted.contains("topsecret"))
+        assertFalse(formatted.contains("toksecret"))
+        assertFalse(formatted.contains("sesssecret"))
+        assertFalse(formatted.contains("user:pass"))
+        assertFalse(formatted.contains("cookievalue"))
+        assertFalse(formatted.contains("cookiecookie"))
+        assertFalse(formatted.contains("authorsecret"))
+        assertFalse(formatted.contains("apisecret"))
+        assertFalse(formatted.contains("Set-Cookie", ignoreCase = true))
+        assertFalse(formatted.contains("Authorization", ignoreCase = true))
+        assertFalse(formatted.contains("cf_clearance"))
+    }
+
+    @Test
+    fun trafficDiagnostic_recordsRedactedManualRedirectHopsForCredentialedRequests() = runBlocking {
+        val transport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                return if (url.startsWith("https://api.example.com/start")) {
+                    HttpResponseSnapshot(
+                        url = url,
+                        statusCode = 302,
+                        headers = mapOf(
+                            "Location" to "/v2/final?session=sesssecret&cf_clearance=clearsecret"
+                        )
+                    )
+                } else {
+                    HttpResponseSnapshot(
+                        url = url,
+                        statusCode = 200,
+                        contentType = "text/html",
+                        body = "<html><body>ok</body></html>",
+                        headers = mapOf("Server" to "origin")
+                    )
+                }
+            }
+        }
+
+        val network = CrestNetwork(
+            transport = transport,
+            credentialsProvider = {
+                AuthorizedCredentials(
+                    apiBaseUrl = "https://api.example.com",
+                    apiKey = "secret-api-key"
+                )
+            }
+        )
+
+        val result = network.fetchHtml("https://api.example.com/start?token=hopsecret")
+        assertTrue(result is CrestFetchResult.Success)
+        val traffic = (result as CrestFetchResult.Success).diagnostic.traffic
+        assertTrue(traffic != null)
+        assertEquals(1, traffic!!.redirects.size)
+        val hop = traffic.redirects.first()
+        assertEquals(302, hop.statusCode)
+        assertFalse(hop.fromUrl.contains("hopsecret"))
+        assertFalse(hop.toUrl.contains("sesssecret"))
+        assertFalse(hop.toUrl.contains("clearsecret"))
+        assertTrue(hop.toUrl.contains("https://api.example.com/v2/final"))
+
+        val formatted = traffic.format()
+        assertTrue(formatted.contains("Redirects:"))
+        assertTrue(formatted.contains("302:"))
+        assertTrue(formatted.contains("Classification: OK_HTML"))
+        assertFalse(formatted.contains("hopsecret"))
+        assertFalse(formatted.contains("sesssecret"))
+        assertFalse(formatted.contains("clearsecret"))
+        assertFalse(formatted.contains("secret-api-key"))
+    }
+
+    @Test
+    fun trafficDiagnostic_networkExceptionIsSanitizedAndClassified() = runBlocking {
+        val transport = object : CrestHttpTransport {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSeconds: Int,
+                allowRedirects: Boolean
+            ): HttpResponseSnapshot {
+                throw IOException("Connection reset with Authorization: Bearer exsecret")
+            }
+        }
+
+        val result = CrestNetwork(transport)
+            .fetchHtml("$baseUrl/?token=urlsecret&api_key=keysecret")
+        assertTrue(result is CrestFetchResult.Failure)
+        val diagnostic = (result as CrestFetchResult.Failure).diagnostic
+        assertEquals(AccessStatus.NETWORK_ERROR, diagnostic.status)
+        val traffic = diagnostic.traffic
+        assertTrue(traffic != null)
+        assertEquals(AccessStatus.NETWORK_ERROR, traffic!!.classification)
+        assertNull(traffic.statusCode)
+        val formatted = traffic.format()
+        assertTrue(formatted.contains("HTTP Status: (no response)"))
+        assertFalse(formatted.contains("urlsecret"))
+        assertFalse(formatted.contains("keysecret"))
+        assertFalse(formatted.contains("exsecret"))
+    }
+
+    @Test
+    fun settings_storesOnlyLatestTrafficAndClearsIt() {
+        val data = mutableMapOf<String, String>()
+        val fakeStore = object : CrestKeyValueStore {
+            override fun getString(key: String): String? = data[key]
+            override fun putString(key: String, value: String) {
+                data[key] = value
+            }
+            override fun clear() {
+                data.clear()
+            }
+        }
+        CrestSettings.initForTest(fakeStore)
+
+        val first = TrafficDiagnostic(
+            method = "GET",
+            requestUrl = "https://uncutmaza.cc/first",
+            statusCode = 403,
+            classification = AccessStatus.CHALLENGE_PAGE
+        )
+        CrestSettings.setLastStatus(
+            DiagnosticResult(
+                status = AccessStatus.CHALLENGE_PAGE,
+                httpCode = 403,
+                message = "Challenge",
+                traffic = first
+            )
+        )
+        assertTrue(CrestSettings.getLastTraffic()!!.contains("/first"))
+
+        val second = TrafficDiagnostic(
+            method = "GET",
+            requestUrl = "https://uncutmaza.cc/second",
+            statusCode = 200,
+            classification = AccessStatus.OK_HTML
+        )
+        CrestSettings.setLastStatus(
+            DiagnosticResult(
+                status = AccessStatus.OK_HTML,
+                httpCode = 200,
+                message = "OK",
+                traffic = second
+            )
+        )
+        val latest = CrestSettings.getLastTraffic()
+        assertTrue(latest!!.contains("/second"))
+        assertFalse(latest.contains("/first"))
+
+        CrestSettings.clear()
+        assertNull(CrestSettings.getLastTraffic())
+        assertEquals("Not tested yet.", CrestSettings.getLastStatus())
+    }
 }

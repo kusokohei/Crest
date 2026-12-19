@@ -87,11 +87,19 @@ class CrestNetwork(
      */
     suspend fun fetchHtml(url: String, referer: String? = null): CrestFetchResult {
         if (!isValidHttpUrl(url)) {
+            val diagnostic = DiagnosticResult(
+                status = AccessStatus.INVALID_URL,
+                message = "Invalid HTTP/HTTPS URL.",
+                url = CrestAccessDiagnostics.redactSecrets(url)
+            )
             return CrestFetchResult.Failure(
-                DiagnosticResult(
-                    status = AccessStatus.INVALID_URL,
-                    message = "Invalid HTTP/HTTPS URL.",
-                    url = CrestAccessDiagnostics.redactSecrets(url)
+                diagnostic.copy(
+                    traffic = CrestAccessDiagnostics.buildTrafficDiagnostic(
+                        method = "GET",
+                        requestUrl = url,
+                        response = null,
+                        classification = diagnostic.status
+                    )
                 )
             )
         }
@@ -109,17 +117,48 @@ class CrestNetwork(
             }
 
             val finalResponse = when (outcome) {
-                is RedirectOutcome.Failure -> return CrestFetchResult.Failure(outcome.diagnostic)
+                is RedirectOutcome.Failure -> {
+                    val diagnostic = outcome.diagnostic.copy(
+                        traffic = CrestAccessDiagnostics.buildTrafficDiagnostic(
+                            method = "GET",
+                            requestUrl = url,
+                            response = outcome.snapshot,
+                            redirects = outcome.redirects,
+                            classification = outcome.diagnostic.status
+                        )
+                    )
+                    return CrestFetchResult.Failure(diagnostic)
+                }
                 is RedirectOutcome.Response -> outcome.snapshot
             }
-            val diagnostic = CrestAccessDiagnostics.classify(finalResponse)
+            val redirects = outcome.redirects
+            val classified = CrestAccessDiagnostics.classify(finalResponse)
+            val diagnostic = classified.copy(
+                traffic = CrestAccessDiagnostics.buildTrafficDiagnostic(
+                    method = "GET",
+                    requestUrl = url,
+                    response = finalResponse,
+                    redirects = redirects,
+                    classification = classified.status
+                )
+            )
             if (diagnostic.isOk) {
                 CrestFetchResult.Success(finalResponse, diagnostic)
             } else {
                 CrestFetchResult.Failure(diagnostic)
             }
         } catch (t: Throwable) {
-            CrestFetchResult.Failure(CrestAccessDiagnostics.classifyException(url, t))
+            val diagnostic = CrestAccessDiagnostics.classifyException(url, t)
+            CrestFetchResult.Failure(
+                diagnostic.copy(
+                    traffic = CrestAccessDiagnostics.buildTrafficDiagnostic(
+                        method = "GET",
+                        requestUrl = url,
+                        response = null,
+                        classification = diagnostic.status
+                    )
+                )
+            )
         }
     }
 
@@ -174,6 +213,7 @@ class CrestNetwork(
         var currentUrl = startUrl
         var currentHeaders = startHeaders
         val visited = mutableSetOf(startUrl)
+        val observedRedirects = mutableListOf<RedirectHop>()
         var redirectCount = 0
 
         while (true) {
@@ -185,52 +225,63 @@ class CrestNetwork(
             )
 
             if (response.statusCode !in REDIRECT_STATUS_CODES) {
-                return RedirectOutcome.Response(response)
+                return RedirectOutcome.Response(response, observedRedirects.toList())
             }
 
             if (redirectCount >= MAX_REDIRECTS) {
                 return RedirectOutcome.Failure(
-                    DiagnosticResult(
+                    diagnostic = DiagnosticResult(
                         status = AccessStatus.HTTP_ERROR,
                         httpCode = response.statusCode,
                         message = "Too many redirects (limit $MAX_REDIRECTS).",
                         url = CrestAccessDiagnostics.redactSecrets(currentUrl)
-                    )
+                    ),
+                    snapshot = response,
+                    redirects = observedRedirects.toList()
                 )
             }
 
             val rawLocation = findHeader(response.headers, "Location")
             if (rawLocation.isNullOrBlank()) {
                 return RedirectOutcome.Failure(
-                    DiagnosticResult(
+                    diagnostic = DiagnosticResult(
                         status = AccessStatus.HTTP_ERROR,
                         httpCode = response.statusCode,
                         message = "Redirect response (HTTP ${response.statusCode}) missing Location header.",
                         url = CrestAccessDiagnostics.redactSecrets(currentUrl)
-                    )
+                    ),
+                    snapshot = response,
+                    redirects = observedRedirects.toList()
                 )
             }
 
             val nextUrl = resolveRedirectUrl(rawLocation, currentUrl)
                 ?: return RedirectOutcome.Failure(
-                    DiagnosticResult(
+                    diagnostic = DiagnosticResult(
                         status = AccessStatus.INVALID_URL,
                         httpCode = response.statusCode,
                         message = "Redirect Location is invalid or uses an unsupported scheme.",
                         url = CrestAccessDiagnostics.redactSecrets(rawLocation)
-                    )
+                    ),
+                    snapshot = response,
+                    redirects = observedRedirects.toList()
                 )
 
             if (!visited.add(nextUrl)) {
+                observedRedirects.add(RedirectHop(response.statusCode, currentUrl, nextUrl))
                 return RedirectOutcome.Failure(
-                    DiagnosticResult(
+                    diagnostic = DiagnosticResult(
                         status = AccessStatus.HTTP_ERROR,
                         httpCode = response.statusCode,
                         message = "Redirect loop detected.",
                         url = CrestAccessDiagnostics.redactSecrets(nextUrl)
-                    )
+                    ),
+                    snapshot = response,
+                    redirects = observedRedirects.toList()
                 )
             }
+
+            observedRedirects.add(RedirectHop(response.statusCode, currentUrl, nextUrl))
 
             // Preserve credential headers ONLY on the exact same origin (scheme, host, port).
             if (!isSameOrigin(nextUrl, currentUrl)) {
@@ -317,8 +368,16 @@ class CrestNetwork(
     }
 
     private sealed class RedirectOutcome {
-        data class Response(val snapshot: HttpResponseSnapshot) : RedirectOutcome()
-        data class Failure(val diagnostic: DiagnosticResult) : RedirectOutcome()
+        data class Response(
+            val snapshot: HttpResponseSnapshot,
+            val redirects: List<RedirectHop> = emptyList()
+        ) : RedirectOutcome()
+
+        data class Failure(
+            val diagnostic: DiagnosticResult,
+            val snapshot: HttpResponseSnapshot? = null,
+            val redirects: List<RedirectHop> = emptyList()
+        ) : RedirectOutcome()
     }
 
     companion object {
