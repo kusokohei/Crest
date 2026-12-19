@@ -1,9 +1,9 @@
 [
     {
-        "fileHash": "sha256-936d27155b49ce9a370d8289b3d5ee31d092b2f27aae5531ec021f38071f3ca8",
+        "fileHash": "sha256-853fa40f67a5e21de4fa77053fe20ecbe9fedbd62b33ad0209159b0f3ac5953f",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/kusokohei/Crest",
-        "fileSize": 47695,
+        "fileSize": 54518,
         "status": 3,
         "language": "en",
         "authors": [
