@@ -1,9 +1,9 @@
 [
     {
-        "fileHash": "sha256-e15f6a645dc5ee15a40888324775d14f83143567f59e46211f335df04d603c6e",
+        "fileHash": "sha256-204ee871d303da9138a8d6a42e7771a11d2d8d76f7e1317840a8f52e75ff0dda",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/kusokohei/Crest",
-        "fileSize": 189876,
+        "fileSize": 189886,
         "status": 3,
         "language": "en",
         "authors": [
@@ -13,7 +13,7 @@
             "Movie",
             "TvSeries"
         ],
-        "version": 9,
+        "version": 10,
         "internalName": "Crest",
         "description": "Crest CloudStream extension",
         "url": "https://raw.githubusercontent.com/kusokohei/Crest/builds/Crest.cs3",
