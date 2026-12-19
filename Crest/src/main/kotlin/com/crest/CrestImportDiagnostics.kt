@@ -44,6 +44,7 @@ data class CrestDomDiagnostics(
     val detailLikeAnchors: Int = 0,
     val thumbnailLinks: Int = 0,
     val listingCandidates: Int = 0,
+    val loopVideoCards: Int = 0,
     val candidates: List<CrestDomCandidateSample> = emptyList()
 )
 
@@ -93,6 +94,7 @@ object CrestImportDiagnostics {
         append("var out=String(c.outerHTML||'').replace(/\\s+/g,' ').trim();return out.slice(0,240);}catch(e){return '';}}")
         append("var anchors=d.querySelectorAll('a');")
         append("var dataTitle=d.querySelectorAll('a[data-title]').length;")
+        append("var loopCards=d.querySelectorAll('.videos-list article.loop-video').length;")
         append("var anchorsWithImages=0;")
         append("for(var i=0;i<anchors.length&&i<400;i++){if(anchors[i].querySelector('img'))anchorsWithImages++;}")
         append("var imgs=d.querySelectorAll('img'),nw=0,nc=0;")
@@ -140,7 +142,7 @@ object CrestImportDiagnostics {
         append("videoElements:d.querySelectorAll('video').length,")
         append("latestVideosElements:latest,hasDetailTitle:!!d.querySelector('h1.entry-title'),")
         append("videoCardClassElements:vc,detailLikeAnchors:detailLinks,")
-        append("thumbnailLinks:thumbLinks,listingCandidates:cand,candidates:samples};")
+        append("thumbnailLinks:thumbLinks,listingCandidates:cand,loopVideoCards:loopCards,candidates:samples};")
         append("}catch(e){return null;}})()")
     }
 
@@ -218,6 +220,7 @@ object CrestImportDiagnostics {
                 detailLikeAnchors = number("detailLikeAnchors"),
                 thumbnailLinks = number("thumbnailLinks"),
                 listingCandidates = number("listingCandidates"),
+                loopVideoCards = number("loopVideoCards"),
                 candidates = samples
             )
         } catch (_: Exception) {
@@ -254,6 +257,7 @@ object CrestImportDiagnostics {
         builder.append("\nValid card count: ").append(validCardCount.coerceAtLeast(0))
         builder.append("\nReason: ").append(safeReason)
         builder.append("\nProbe: a[data-title]=").append(diagnostics.dataTitleAnchors)
+            .append(", .videos-list article.loop-video=").append(diagnostics.loopVideoCards)
             .append(", anchors=").append(diagnostics.anchors)
             .append(", anchors with images=").append(diagnostics.anchorsWithImages)
             .append(", images=").append(diagnostics.images)

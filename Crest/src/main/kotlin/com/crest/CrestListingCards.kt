@@ -25,19 +25,19 @@ data class ListingDetection(
  * Shared listing-card detection rules.
  *
  * Order of preference:
- * 1. The previously confirmed `a[data-title]` selector. When that selector is present
+ * 1. The verified UncutMaza (Retrotube theme) card selector
+ *    `.videos-list article.loop-video`, scoped to the listing container so carousel
+ *    clones (`.bx-clone`) and related-video blocks are not counted as listing cards.
+ * 2. The previously confirmed `a[data-title]` selector. When that selector is present
  *    on the page, its parsing behavior is preserved unchanged.
- * 2. Only when no `a[data-title]` element exists, a conservative structural fallback:
- *    an anchor on the UncutMaza HTTPS site with a detail-like path, a valid non-placeholder
- *    thumbnail image, and a usable title. Navigation, header, footer, sidebar, logo,
- *    advertisement, tracking, search, taxonomy, homepage, media and empty-title links
- *    are excluded, and duplicate detail URLs are removed.
- *
- * The fallback intentionally does not hardcode unverified site-specific class names.
- * The DOM diagnostic probe reports the real page structure so any further selector can
- * be confirmed from device evidence before it is added.
+ * 3. Only when neither primary selector yields items, a conservative structural
+ *    fallback: an anchor on the UncutMaza HTTPS site with a detail-like path, a valid
+ *    non-placeholder thumbnail image, and a usable title. Navigation, header, footer,
+ *    sidebar, logo, advertisement, tracking, search, taxonomy, homepage, media and
+ *    empty-title links are excluded, and duplicate detail URLs are removed.
  */
 object CrestListingCards {
+    const val UNCUTMAZA_CARD_SELECTOR = ".videos-list article.loop-video"
     const val PRIMARY_CARD_SELECTOR = "a[data-title]"
 
     private val EXCLUDED_CLASS_PATTERN = Regex(
@@ -91,11 +91,23 @@ object CrestListingCards {
     }
 
     fun detect(document: Document, baseUrl: String): ListingDetection {
-        val primaryElements = document.select(PRIMARY_CARD_SELECTOR)
-        val items = if (primaryElements.isNotEmpty()) {
-            parsePrimaryCards(primaryElements, baseUrl)
+        val uncutmazaElements = document.select(UNCUTMAZA_CARD_SELECTOR)
+        val uncutmazaItems = if (uncutmazaElements.isNotEmpty()) {
+            parseUncutmazaCards(uncutmazaElements, baseUrl)
         } else {
             emptyList()
+        }
+        val legacyElements = document.select(PRIMARY_CARD_SELECTOR)
+        val legacyItems = if (uncutmazaItems.isEmpty() && legacyElements.isNotEmpty()) {
+            parsePrimaryCards(legacyElements, baseUrl)
+        } else {
+            emptyList()
+        }
+        val items = if (uncutmazaItems.isNotEmpty()) uncutmazaItems else legacyItems
+        val primaryCardCount = if (uncutmazaElements.isNotEmpty()) {
+            uncutmazaElements.size
+        } else {
+            legacyElements.size
         }
 
         var candidateAnchors = 0
@@ -142,8 +154,10 @@ object CrestListingCards {
         val usedFallback = items.isEmpty() && fallbackItems.isNotEmpty()
         val reason = when {
             finalItems.isNotEmpty() -> ""
-            primaryElements.isNotEmpty() ->
+            legacyElements.isNotEmpty() ->
                 "Video cards marked with a[data-title] were present, but none had a valid title and link."
+            uncutmazaElements.isNotEmpty() ->
+                "Video cards marked with .videos-list article.loop-video were present, but none had a valid title and link."
             candidateAnchors == 0 ->
                 "No detail-like links were found on the page."
             candidateThumbnailLinks == 0 ->
@@ -155,13 +169,68 @@ object CrestListingCards {
         }
         return ListingDetection(
             items = finalItems,
-            primaryCardCount = primaryElements.size,
+            primaryCardCount = primaryCardCount,
             candidateAnchors = candidateAnchors,
             candidateThumbnailLinks = candidateThumbnailLinks,
             validCardCount = finalItems.size,
             reason = reason,
             usedStructuralFallback = usedFallback
         )
+    }
+
+    /**
+     * Parses one verified UncutMaza listing card (`article.loop-video`). Mirrors the
+     * captured Uncutmaza behavior: first linked detail URL; title from the anchor
+     * `title` attribute, then `header.entry-header span` / `header.entry-header`, then
+     * `img[alt]`; poster from `data-lazy-src` -> `data-src` -> `src` -> card
+     * `data-main-thumb` skipping `data:` placeholders; HD flag from `span.hd-video`.
+     * Also used for related-video cards on detail pages.
+     */
+    internal fun parseUncutmazaCard(card: Element, baseUrl: String): ParsedItem? {
+        val anchor = card.selectFirst("a[href]") ?: return null
+        val itemUrl = CrestParser.resolveUrl(baseUrl, anchor.attr("href")) ?: return null
+        val rawTitle = anchor.attr("title").trim().takeIf { it.isNotEmpty() }
+            ?: card.selectFirst("header.entry-header span")?.text()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: card.selectFirst("header.entry-header")?.text()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: card.selectFirst("img[alt]")?.attr("alt")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return null
+        val img = card.selectFirst("img")
+        val posterRaw = listOfNotNull(
+            img?.attr("data-lazy-src"),
+            img?.attr("data-src"),
+            img?.attr("src"),
+            card.attr("data-main-thumb")
+        ).map { it.trim() }
+            .firstOrNull { it.isNotEmpty() && !it.startsWith("data:", ignoreCase = true) }
+        val normalized = CrestTitleNormalizer.normalize(rawTitle)
+        val displayTitle = normalized.displayTitle.takeIf { it.isNotBlank() } ?: rawTitle
+        return ParsedItem(
+            title = displayTitle,
+            url = itemUrl,
+            posterUrl = CrestParser.resolveUrl(baseUrl, posterRaw),
+            duration = card.selectFirst(".duration")?.text()?.trim()?.takeIf { it.isNotEmpty() },
+            views = card.selectFirst(".views")?.text()?.trim()?.takeIf { it.isNotEmpty() },
+            rating = CrestParser.extractRating(card),
+            isHd = card.selectFirst("span.hd-video") != null,
+            season = normalized.season,
+            episode = normalized.episode,
+            year = normalized.year,
+            quality = normalized.quality
+        )
+    }
+
+    private fun parseUncutmazaCards(
+        cards: List<Element>,
+        baseUrl: String
+    ): List<ParsedItem> {
+        val seenUrls = LinkedHashSet<String>()
+        val results = mutableListOf<ParsedItem>()
+        for (card in cards) {
+            val item = parseUncutmazaCard(card, baseUrl) ?: continue
+            if (!seenUrls.add(item.url)) continue
+            results.add(item)
+        }
+        return results
     }
 
     private fun parsePrimaryCards(

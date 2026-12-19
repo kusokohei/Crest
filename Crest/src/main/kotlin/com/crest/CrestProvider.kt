@@ -16,9 +16,11 @@ import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
-import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import java.net.URI
+import kotlin.coroutines.cancellation.CancellationException
 
 class CrestProvider(
     private val network: CrestNetwork = CrestNetwork.default(),
@@ -28,9 +30,13 @@ class CrestProvider(
     override var name = "Crest"
     override var lang = "en"
     override val hasMainPage = true
-    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
+    override val hasDownloadSupport = true
+    override val hasQuickSearch = false
+    override val supportedTypes = setOf(TvType.NSFW)
     override val mainPage = mainPageOf(
-        CrestHomepage.homepageUrl(mainUrl) to CrestHomepage.PAGE_NAME
+        *CrestHomepage.SECTIONS.map { section ->
+            CrestHomepage.sectionUrl(section.path, mainUrl) to section.name
+        }.toTypedArray()
     )
 
     private val dataSource: CrestDataSource
@@ -42,28 +48,32 @@ class CrestProvider(
         )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // CloudStream passes the MainPageRequest.data declared in mainPage. Only the
-        // canonical root homepage (with or without a trailing slash) may populate Latest
-        // Videos; a detail or search URL in request.data is rejected explicitly.
+        // Only the seven registered UncutMaza section URLs (root, tag and category
+        // listings) may populate mainPage sections. Detail, search, paginated, foreign,
+        // or non-HTTP URLs in request.data are rejected explicitly.
         val requestedUrl = request.data.trim()
-        if (page < 1 || !CrestHomepage.isHomepageRequestUrl(requestedUrl, mainUrl)) {
+        val sectionPath = CrestHomepage.sectionPathForUrl(requestedUrl, mainUrl)
+        if (page < 1 || sectionPath == null) {
             val safeUrl = CrestAccessDiagnostics.redactSecrets(requestedUrl)
             val diagnostic = DiagnosticResult(
                 status = AccessStatus.INVALID_URL,
-                message = "Homepage request rejected: \"$safeUrl\" is not the UncutMaza homepage URL " +
-                    "(${CrestHomepage.HOMEPAGE_URL}).",
-                detail = "Crest only maps the homepage listing to Latest Videos. Detail or search URLs " +
-                    "cannot be used as a homepage request.",
+                message = "Homepage request rejected: \"$safeUrl\" is not a registered UncutMaza section URL.",
+                detail = "Crest maps only the seven homepage sections declared in mainPage " +
+                    "(Latest Videos, 2026 Hindi Sex Video, Hindi Hot Web Series, Porn Web Series, " +
+                    "Hindi Uncut Films, Ullu Originals Web Series, Niks Indian Porn). Detail or " +
+                    "search URLs cannot be used as a homepage request.",
                 url = safeUrl
             )
             CrestSettings.setLastStatus(diagnostic)
             throw ErrorLoadingException(diagnostic.message)
         }
 
-        return when (val result = dataSource.fetchHomepage(page)) {
+        val sectionUrl = CrestHomepage.sectionUrl(sectionPath, mainUrl)
+        return when (val result = dataSource.fetchListing(sectionUrl, page)) {
             is CrestSourceResult.Success -> {
-                if (result.data.isEmpty()) {
-                    // Never present a successful but empty homepage; surface a diagnostic instead.
+                val items = result.data.items
+                if (items.isEmpty()) {
+                    // Never present a successful but empty listing; surface a diagnostic instead.
                     val diagnostic = DiagnosticResult(
                         status = AccessStatus.PARSING_ERROR,
                         message = CrestHomepage.IMPORTED_HOMEPAGE_NO_CARDS_MESSAGE,
@@ -74,14 +84,14 @@ class CrestProvider(
                     CrestSettings.setLastStatus(diagnostic)
                     throw ErrorLoadingException(diagnostic.message)
                 }
-                val cards = CrestHomepage.mapHomepageItems(result.data, mainUrl)
+                val cards = CrestHomepage.mapHomepageItems(items, mainUrl)
                 if (cards.isEmpty()) {
                     // The listing had parsed cards, but none could be mapped to valid
                     // CloudStream items. Report this distinctly instead of an empty response.
                     val diagnostic = DiagnosticResult(
                         status = AccessStatus.PARSING_ERROR,
                         message = CrestHomepage.MAPPING_EMPTY_MESSAGE,
-                        detail = "The homepage listing contained ${result.data.size} parsed card(s), but " +
+                        detail = "The homepage listing contained ${items.size} parsed card(s), but " +
                             "none had a valid non-empty title and detail URL for CloudStream.",
                         url = result.diagnostic.url,
                         fromSnapshot = result.diagnostic.fromSnapshot
@@ -91,11 +101,11 @@ class CrestProvider(
                 }
                 CrestSettings.setLastStatus(result.diagnostic)
                 return newHomePageResponse(
-                    name = request.name.ifBlank { CrestHomepage.PAGE_NAME },
+                    name = request.name.ifBlank { CrestHomepage.sectionName(sectionPath) },
                     list = cards.map { it.toSearchResponse() },
-                    // Crest has no verified pagination for the imported homepage snapshot,
-                    // so it never advertises a next page it cannot actually serve.
-                    hasNext = false
+                    // hasNext is only advertised when `.pagination` actually links to
+                    // `/page/{page + 1}` and the current page produced cards.
+                    hasNext = result.data.hasNext && cards.isNotEmpty()
                 )
             }
 
@@ -125,15 +135,20 @@ class CrestProvider(
             is CrestSourceResult.Success -> {
                 CrestSettings.setLastStatus(result.diagnostic)
                 val detail = result.data
+                // Every detail page is a single video (even titles containing "Web Series").
+                // Related-video cards on the page are recommendations, not episodes.
                 newMovieLoadResponse(
                     name = detail.title,
                     url = detail.url,
-                    type = TvType.Movie,
+                    type = TvType.NSFW,
                     dataUrl = detail.url
                 ) {
                     posterUrl = detail.posterUrl
                     plot = detail.plot
+                    tags = detail.tags
                     year = detail.year
+                    duration = detail.durationMinutes
+                    recommendations = detail.recommendations.map { it.toSearchResponse() }
                 }
             }
 
@@ -150,70 +165,111 @@ class CrestProvider(
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val result = dataSource.fetchVideoSources(data)
-        val sources = when (result) {
-            is CrestSourceResult.Success -> {
-                CrestSettings.setLastStatus(result.diagnostic)
-                result.data
-            }
+        var found = false
+        val emitted = mutableSetOf<String>()
 
-            is CrestSourceResult.Failure -> {
-                CrestSettings.setLastStatus(result.diagnostic)
-                return false
-            }
-        }
-
-        if (sources.isEmpty()) return false
-
-        var foundAny = false
-        for (source in sources) {
+        suspend fun emit(stream: ParsedVideoSource) {
+            if (!emitted.add(stream.url)) return
             // Emit only subtitles that were actually present as <track> data on the page.
-            for (subtitle in source.subtitles) {
+            for (subtitle in stream.subtitles) {
                 subtitleCallback(newSubtitleFile(subtitle.lang, subtitle.url))
             }
+            val path = runCatching { URI(stream.url).path }.getOrNull()
+                ?: stream.url.substringBefore('?')
+            val lowerPath = path.lowercase()
+            val type = when {
+                lowerPath.endsWith(".m3u8") -> ExtractorLinkType.M3U8
+                lowerPath.endsWith(".mpd") -> ExtractorLinkType.DASH
+                else -> ExtractorLinkType.VIDEO
+            }
+            val link = newExtractorLink(
+                source = name,
+                name = when (type) {
+                    ExtractorLinkType.M3U8 -> "$name HLS"
+                    ExtractorLinkType.DASH -> "$name DASH"
+                    else -> "$name MP4"
+                },
+                url = stream.url,
+                type = type
+            ) {
+                // Captured CDN requests used https://uncutmaza.cc/ as Referer and sent no cookies.
+                referer = "$mainUrl/"
+                quality = getQualityFromName(stream.url)
+                headers = mapOf(
+                    "Referer" to "$mainUrl/",
+                    "Origin" to mainUrl,
+                    "Accept" to "*/*"
+                )
+            }
+            callback(link)
+            found = true
+        }
 
-            when (source.kind) {
-                VideoSourceKind.DIRECT_VIDEO -> {
-                    val linkType = detectLinkType(source)
-                    val link = newExtractorLink(
-                        source = name,
-                        name = name,
-                        url = source.url,
-                        type = linkType
-                    ) {
-                        referer = source.referer ?: "$mainUrl/"
-                        quality = source.quality?.height ?: Qualities.Unknown.value
-                        headers = source.headers
-                    }
-                    callback(link)
-                    foundAny = true
+        var streams: List<ParsedVideoSource> = emptyList()
+        var embeds: List<String> = emptyList()
+
+        if (CrestParser.isDirectVideoUrl(data)) {
+            streams = listOfNotNull(CrestParser.toStreamSource(data, data))
+        } else {
+            val htmlResult = dataSource.fetchPageHtml(data, referer = null)
+            val page = when (htmlResult) {
+                is CrestSourceResult.Success -> {
+                    CrestSettings.setLastStatus(htmlResult.diagnostic)
+                    htmlResult.data
                 }
-
-                VideoSourceKind.IFRAME_EMBED -> {
-                    // Let CloudStream's extractors resolve iframe embeds; do not treat an
-                    // iframe URL as a direct video file. Returned links keep their own
-                    // referer, headers, quality, and link type.
-                    val resolved = loadExtractor(
-                        source.url,
-                        source.referer ?: "$mainUrl/",
-                        subtitleCallback,
-                        callback
-                    )
-                    if (resolved) foundAny = true
+                is CrestSourceResult.Failure -> {
+                    CrestSettings.setLastStatus(htmlResult.diagnostic)
+                    return false
                 }
             }
+            val detail = CrestParser.parseDetailHtml(page.html, page.url)
+            if (detail != null) {
+                streams = detail.sources.filter { it.kind == VideoSourceKind.DIRECT_VIDEO }
+                embeds = detail.embeds
+            } else {
+                streams = CrestParser.parseDirectStreams(page.html, page.url)
+                embeds = CrestParser.parseEmbeds(page.html, page.url).map { it.url }
+            }
         }
-        return foundAny
+
+        for (stream in streams) emit(stream)
+
+        for (embed in embeds) {
+            // Known embed hosts are resolved by CloudStream's built-in extractors.
+            val resolved = try {
+                loadExtractor(embed, data, subtitleCallback, callback)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            if (resolved) {
+                found = true
+                continue
+            }
+
+            // Unknown embed host: fetch the embed page via the data source (snapshot or
+            // ordinary network, no browser cookies) and scan it for direct video URLs.
+            val embedResult = dataSource.fetchPageHtml(embed, referer = data)
+            val embedPage = (embedResult as? CrestSourceResult.Success)?.data ?: continue
+            CrestParser.parseDirectStreams(embedPage.html, embed).forEach { emit(it) }
+        }
+
+        return found
     }
 
     private fun ParsedItem.toSearchResponse(): SearchResponse {
         return newMovieSearchResponse(
             name = title,
             url = url,
-            type = TvType.Movie
+            type = TvType.NSFW
         ) {
             posterUrl = this@toSearchResponse.posterUrl
-            quality = this@toSearchResponse.quality?.let { toSearchQuality(it) }
+            quality = if (this@toSearchResponse.isHd) {
+                SearchQuality.HD
+            } else {
+                this@toSearchResponse.quality?.let { toSearchQuality(it) }
+            }
         }
     }
 
@@ -221,10 +277,14 @@ class CrestProvider(
         return newMovieSearchResponse(
             name = name,
             url = url,
-            type = TvType.Movie
+            type = TvType.NSFW
         ) {
             posterUrl = this@toSearchResponse.posterUrl
-            quality = this@toSearchResponse.quality?.let { toSearchQuality(it) }
+            quality = if (this@toSearchResponse.isHd) {
+                SearchQuality.HD
+            } else {
+                this@toSearchResponse.quality?.let { toSearchQuality(it) }
+            }
         }
     }
 
@@ -236,16 +296,6 @@ class CrestProvider(
             VideoQuality.Q720 -> SearchQuality.SD
             VideoQuality.Q480 -> SearchQuality.SD
             VideoQuality.Q360 -> SearchQuality.SD
-        }
-    }
-
-    private fun detectLinkType(source: ParsedVideoSource): ExtractorLinkType {
-        val lowerUrl = source.url.lowercase()
-        val lowerMime = source.mimeType?.lowercase().orEmpty()
-        return if (lowerUrl.contains(".m3u8") || lowerMime.contains("mpegurl")) {
-            ExtractorLinkType.M3U8
-        } else {
-            ExtractorLinkType.VIDEO
         }
     }
 

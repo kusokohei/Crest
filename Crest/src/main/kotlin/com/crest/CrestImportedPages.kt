@@ -743,6 +743,7 @@ class ImportedPagesStore(
                 return true
             }
             return document.select("a[data-title]").isEmpty() &&
+                document.select(".videos-list article.loop-video").isEmpty() &&
                 document.selectFirst("h1.entry-title")?.text()?.trim().isNullOrEmpty() &&
                 document.select("video").isEmpty() &&
                 document.body().text().trim().isEmpty()

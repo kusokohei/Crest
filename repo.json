@@ -1,6 +1,6 @@
 {
   "name": "Crest",
-  "description": "Crest CloudStream extension repository",
+  "description": "Crest NSFW CloudStream extension repository",
   "manifestVersion": 1,
   "pluginLists": [
     "https://raw.githubusercontent.com/kusokohei/Crest/builds/plugins.json"

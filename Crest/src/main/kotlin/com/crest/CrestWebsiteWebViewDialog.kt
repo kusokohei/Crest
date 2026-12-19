@@ -50,18 +50,26 @@ data class WebViewPageProbe(
     val bodyTextSample: String,
     val challengeDetected: Boolean = false,
     val linkedCardCandidates: Int = 0,
-    val listingHeading: Boolean = false
+    val listingHeading: Boolean = false,
+    val loopVideoCards: Int = 0
 ) {
     val isComplete: Boolean get() = readyState.equals("complete", ignoreCase = true)
     val isInteractive: Boolean get() = readyState.equals("interactive", ignoreCase = true)
 
-    /** Primary `a[data-title]` count when present, otherwise the structural linked-card count. */
+    /**
+     * Uncutmaza listing-card count when present, otherwise the primary `a[data-title]`
+     * count, otherwise the structural linked-card count.
+     */
     val effectiveCardCount: Int
-        get() = if (cardCount > 0) cardCount else linkedCardCandidates
+        get() = when {
+            loopVideoCards > 0 -> loopVideoCards
+            cardCount > 0 -> cardCount
+            else -> linkedCardCandidates
+        }
 
     val hasMeaningfulContent: Boolean
-        get() = cardCount > 0 || linkedCardCandidates > 0 || hasDetailTitle ||
-            videoCount > 0 || bodyTextLength > 0
+        get() = loopVideoCards > 0 || cardCount > 0 || linkedCardCandidates > 0 ||
+            hasDetailTitle || videoCount > 0 || bodyTextLength > 0
 }
 
 /**
@@ -79,17 +87,26 @@ data class WebViewReadiness(
     val bodyTextSample: String,
     val challengeDetected: Boolean = false,
     val linkedCardCandidates: Int = 0,
-    val listingHeading: Boolean = false
+    val listingHeading: Boolean = false,
+    val loopVideoCards: Int = 0
 ) {
     val isComplete: Boolean get() = readyState.equals("complete", ignoreCase = true)
     val isInteractive: Boolean get() = readyState.equals("interactive", ignoreCase = true)
 
-    /** Primary `a[data-title]` count when present, otherwise the structural linked-card count. */
+    /**
+     * Uncutmaza listing-card count when present, otherwise the primary `a[data-title]`
+     * count, otherwise the structural linked-card count.
+     */
     val effectiveCardCount: Int
-        get() = if (cardCount > 0) cardCount else linkedCardCandidates
+        get() = when {
+            loopVideoCards > 0 -> loopVideoCards
+            cardCount > 0 -> cardCount
+            else -> linkedCardCandidates
+        }
 
     val hasStructuralContent: Boolean
-        get() = cardCount > 0 || linkedCardCandidates > 0 || hasDetailTitle || videoCount > 0
+        get() = loopVideoCards > 0 || cardCount > 0 || linkedCardCandidates > 0 ||
+            hasDetailTitle || videoCount > 0
 }
 
 /**
@@ -163,7 +180,8 @@ object CrestJavascriptResult {
                 bodyTextSample = text("bodyTextSample").take(400),
                 challengeDetected = flag("challengeDetected"),
                 linkedCardCandidates = number("linkedCardCandidates"),
-                listingHeading = flag("listingHeading")
+                listingHeading = flag("listingHeading"),
+                loopVideoCards = number("loopVideoCards")
             )
         } catch (_: Exception) {
             null
@@ -211,7 +229,8 @@ object CrestJavascriptResult {
                 bodyTextSample = text("bodyTextSample").take(400),
                 challengeDetected = flag("challengeDetected"),
                 linkedCardCandidates = number("linkedCardCandidates"),
-                listingHeading = flag("listingHeading")
+                listingHeading = flag("listingHeading"),
+                loopVideoCards = number("loopVideoCards")
             )
         } catch (_: Exception) {
             null
@@ -272,6 +291,7 @@ object CrestImportReadiness {
             "html:r?String(r.outerHTML||''):''," +
             "bodyTextLength:t.length," +
             "cardCount:d.querySelectorAll('a[data-title]').length," +
+            "loopVideoCards:d.querySelectorAll('.videos-list article.loop-video').length," +
             "linkedCardCandidates:linkedCardCount(d)," +
             "listingHeading:hasListingHeading(d)," +
             "hasDetailTitle:!!d.querySelector('h1.entry-title')," +
@@ -303,6 +323,7 @@ object CrestImportReadiness {
             "readyState:String(d.readyState||'')," +
             "bodyTextLength:t.length," +
             "cardCount:d.querySelectorAll('a[data-title]').length," +
+            "loopVideoCards:d.querySelectorAll('.videos-list article.loop-video').length," +
             "linkedCardCandidates:linkedCardCount(d)," +
             "listingHeading:hasListingHeading(d)," +
             "hasDetailTitle:!!d.querySelector('h1.entry-title')," +
@@ -336,6 +357,7 @@ object CrestImportReadiness {
      * root homepage; a visible heading alone is never sufficient.
      */
     private fun isStructurallyReady(snapshot: WebViewReadiness): Boolean {
+        if (snapshot.loopVideoCards > 0) return true
         if (snapshot.cardCount > 0) return true
         if (snapshot.hasDetailTitle || snapshot.videoCount > 0) return true
         if (snapshot.linkedCardCandidates > 0) {
@@ -347,6 +369,7 @@ object CrestImportReadiness {
     }
 
     private fun isStructurallyReady(probe: WebViewPageProbe): Boolean {
+        if (probe.loopVideoCards > 0) return true
         if (probe.cardCount > 0) return true
         if (probe.hasDetailTitle || probe.videoCount > 0) return true
         if (probe.linkedCardCandidates > 0) {
@@ -1040,7 +1063,9 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
                 val safeUrl = CrestAccessDiagnostics.redactSecrets(snapshot.url)
                 val isHomepage = snapshot.url == ImportedPagesStore.SITE_HOME_URL &&
                     snapshot.pageType == ImportedPageType.LISTING
-                val refreshLine = if (isHomepage) {
+                // Refresh CloudStream only after a persisted, validated listing snapshot
+                // (root, registered section, or page/N); detail and search never refresh.
+                val refreshLine = if (CrestHomepageAutoImport.isAcceptedHomepageSnapshot(snapshot)) {
                     refreshCloudStreamIfNeeded(snapshot, outcome.changed)
                 } else {
                     null
@@ -1055,8 +1080,13 @@ class CrestWebsiteWebViewDialog : AppCompatDialogFragment() {
                     }
                     snapshot.pageType == ImportedPageType.SEARCH ->
                         "Search results imported successfully — ${snapshot.cardCount} video cards detected."
-                    snapshot.pageType == ImportedPageType.LISTING ->
-                        "Listing page imported successfully — ${snapshot.cardCount} video cards detected."
+                    snapshot.pageType == ImportedPageType.LISTING -> buildString {
+                        append("Listing page imported successfully — ${snapshot.cardCount} video cards detected.")
+                        if (!refreshLine.isNullOrBlank()) {
+                            append('\n')
+                            append(refreshLine)
+                        }
+                    }
                     snapshot.pageType == ImportedPageType.DETAIL ->
                         "Detail page imported successfully."
                     else -> "Page imported successfully."

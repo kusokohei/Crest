@@ -226,7 +226,7 @@ class CrestSettingsFragment : BottomSheetDialogFragment() {
         })
         titles.addView(CrestUi.bodyText(
             ctx,
-            "Crest extension v${CrestSettingsStatus.EXTENSION_VERSION} · Automatic homepage import + Authorized API",
+            "Crest NSFW extension v${CrestSettingsStatus.EXTENSION_VERSION} · Automatic homepage import + Authorized API",
             11f
         ).apply {
             alpha = 0.82f

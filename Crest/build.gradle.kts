@@ -1,5 +1,5 @@
 // Use an integer for CloudStream plugin version numbers.
-version = 10
+version = 11
 
 dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
@@ -9,7 +9,7 @@ dependencies {
 }
 
 cloudstream {
-    description = "Crest CloudStream extension"
+    description = "Crest NSFW CloudStream extension"
     authors = listOf("crest")
 
     /**
@@ -21,8 +21,9 @@ cloudstream {
      */
     status = 3
 
-    // Update this list to match the exact content types served by your site.
-    tvTypes = listOf("Movie", "TvSeries")
+    // Every item is a single NSFW video; titles containing "Web Series" are still
+    // single-video detail pages, matching the Uncutmaza extension metadata.
+    tvTypes = listOf("NSFW")
 
     language = "en"
 }

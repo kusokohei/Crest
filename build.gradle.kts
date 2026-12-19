@@ -90,6 +90,14 @@ subprojects {
 
         // Local deterministic unit tests for HTML/URL parsing logic
         testImplementation("junit:junit:4.13.2")
+        testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+        testImplementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+        // CloudStream's extractor registry constructs Rabbitstream, which links against cryptography-kotlin.
+        testImplementation("dev.whyoleg.cryptography:cryptography-core:0.4.0")
+        testImplementation("dev.whyoleg.cryptography:cryptography-provider-jdk:0.4.0")
+        // The CloudStream Gradle plugin downloads its API stub jar and adds it as compileOnly
+        // for the main source set; unit tests need the same jar explicitly.
+        testImplementation(files(File(gradle.gradleUserHomeDir, "caches/cloudstream/cloudstream/cloudstream.jar")))
     }
 }
 

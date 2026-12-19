@@ -56,7 +56,10 @@ class HomepageAutoImportDetector {
             reset()
             return HomepageAutoImportDecision(HomepageAutoImportState.VERIFICATION_REQUIRED)
         }
-        if (canonical != ImportedPagesStore.SITE_HOME_URL) {
+        // Automatic import applies only to listing pages: the root homepage, registered
+        // tag/category sections, and their `/page/N` pages. Search, detail, unregistered,
+        // and foreign pages never qualify.
+        if (!CrestHomepageAutoImport.isListingPageUrl(canonical)) {
             reset()
             return HomepageAutoImportDecision(HomepageAutoImportState.WEBSITE_BROWSING)
         }
@@ -70,7 +73,9 @@ class HomepageAutoImportDetector {
             return HomepageAutoImportDecision(HomepageAutoImportState.WEBSITE_BROWSING)
         }
         val cardCount = snapshot.effectiveCardCount
-        val structuralOnly = snapshot.cardCount <= 0 && snapshot.linkedCardCandidates > 0
+        val structuralOnly = snapshot.loopVideoCards <= 0 &&
+            snapshot.cardCount <= 0 &&
+            snapshot.linkedCardCandidates > 0
         if (cardCount <= 0 || (structuralOnly && !snapshot.listingHeading)) {
             reset()
             val state = if (snapshot.isComplete) {
@@ -155,6 +160,7 @@ object CrestHomepageAutoImport {
             "readyState:String(d.readyState||'')," +
             "bodyTextLength:t.length," +
             "cardCount:d.querySelectorAll('a[data-title]').length," +
+            "loopVideoCards:d.querySelectorAll('.videos-list article.loop-video').length," +
             "linkedCardCandidates:linkedCardCount(d)," +
             "listingHeading:hasListingHeading(d)," +
             "hasDetailTitle:!!d.querySelector('h1.entry-title')," +
@@ -232,11 +238,24 @@ object CrestHomepageAutoImport {
         }
     }
 
-    /** True for the stored snapshot shape that Latest Videos is allowed to use. */
+    /**
+     * True when [canonicalUrl] is an UncutMaza listing URL: the root homepage, a
+     * registered tag/category section, or a `/page/{n}` page of either. Search queries,
+     * detail pages, unregistered paths, and foreign URLs are rejected.
+     */
+    fun isListingPageUrl(canonicalUrl: String?): Boolean {
+        return CrestHomepage.listingSectionPath(canonicalUrl) != null
+    }
+
+    /**
+     * True for a stored, validated listing snapshot that CloudStream may refresh for:
+     * the root homepage, a registered section, or a section/root `/page/N` page with
+     * parsed cards. Detail, search, and cardless snapshots are never accepted.
+     */
     fun isAcceptedHomepageSnapshot(snapshot: ImportedPageSnapshot): Boolean {
-        return snapshot.url == ImportedPagesStore.SITE_HOME_URL &&
-            snapshot.pageType == ImportedPageType.LISTING &&
-            snapshot.cardCount > 0
+        return snapshot.pageType == ImportedPageType.LISTING &&
+            snapshot.cardCount > 0 &&
+            isListingPageUrl(snapshot.url)
     }
 
     fun looksLikeChallenge(snapshot: WebViewReadiness): Boolean {
@@ -266,12 +285,10 @@ object CrestHomepageAutoImport {
             )
         }
         val canonical = ImportedPagesStore.canonicalize(probe.url)
-        if (canonical != ImportedPagesStore.SITE_HOME_URL) {
-            return HomepageCaptureCheck.Rejected(
+            ?: return HomepageCaptureCheck.Rejected(
                 HomepageAutoImportState.IMPORT_FAILED,
-                "The captured page is not ${ImportedPagesStore.SITE_HOME_URL}."
+                "The captured page is not an UncutMaza HTTPS page."
             )
-        }
         if (!probe.isComplete && !probe.readyState.equals("interactive", ignoreCase = true)) {
             return HomepageCaptureCheck.Rejected(
                 HomepageAutoImportState.IMPORT_FAILED,
@@ -307,12 +324,19 @@ object CrestHomepageAutoImport {
                 "This is a video detail page (h1.entry-title), not the homepage listing."
             )
         }
+        // Automatic capture only stores listing pages (root, registered sections, page/N).
+        if (!isListingPageUrl(canonical)) {
+            return HomepageCaptureCheck.Rejected(
+                HomepageAutoImportState.IMPORT_FAILED,
+                "The captured page is not an UncutMaza listing page."
+            )
+        }
         val detection = CrestListingCards.detect(document, canonical)
         if (detection.usedStructuralFallback && !CrestListingCards.hasListingHeading(document)) {
             return HomepageCaptureCheck.Rejected(
                 HomepageAutoImportState.NO_VIDEO_CARDS_DETECTED,
                 "no recognizable listing heading (such as \"Latest videos\") was found on " +
-                    "${ImportedPagesStore.SITE_HOME_URL}."
+                    "$canonical."
             )
         }
         val parsed = detection.items
@@ -320,7 +344,7 @@ object CrestHomepageAutoImport {
         if (parsed.isEmpty() || mapped.isEmpty()) {
             return HomepageCaptureCheck.Rejected(
                 HomepageAutoImportState.NO_VIDEO_CARDS_DETECTED,
-                "wait for the video listing to appear on ${ImportedPagesStore.SITE_HOME_URL}. " +
+                "wait for the video listing to appear on $canonical. " +
                     "Candidate anchors found: ${detection.candidateAnchors}, candidate " +
                     "thumbnail links found: ${detection.candidateThumbnailLinks}, valid cards: " +
                     "${detection.validCardCount}." +
